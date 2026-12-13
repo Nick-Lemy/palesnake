@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,18 +8,21 @@ const installer = join(import.meta.dir, "install.sh");
 const asset = "palesnake-linux-x64";
 
 async function withRelease(testInstall: (fixture: {
-  install: () => ReturnType<typeof Bun.spawnSync>;
+  install: (overrides?: Record<string, string>) => ReturnType<typeof Bun.spawnSync>;
   publish: (contents: string) => Promise<void>;
   binary: string;
   installDir: string;
   releaseDir: string;
+  home: string;
+  env: Record<string, string | undefined>;
 }) => Promise<void>) {
-  const root = await mkdtemp(join(tmpdir(), "palesnake-install-test-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "palesnake-install-test-")));
   try {
     const mocks = join(root, "mocks");
     const releaseDir = join(root, "release");
     const installDir = join(root, "install directory");
-    await Promise.all([mkdir(mocks), mkdir(releaseDir)]);
+    const home = join(root, "home");
+    await Promise.all([mkdir(mocks), mkdir(releaseDir), mkdir(home)]);
 
     await Bun.write(join(mocks, "uname"), `#!/bin/sh
 case "$1" in
@@ -41,17 +44,25 @@ cp "$PALESNAKE_TEST_RELEASE/$asset" "$output"
 `);
     await Promise.all([chmod(join(mocks, "curl"), 0o755), chmod(join(mocks, "uname"), 0o755)]);
 
+    const env = {
+      ...process.env,
+      HOME: home,
+      SHELL: "/bin/sh",
+      ZDOTDIR: home,
+      XDG_DATA_HOME: join(home, ".local", "share"),
+      ENV: undefined,
+      BASH_ENV: undefined,
+      PATH: `${mocks}:${installDir}:${process.env.PATH ?? ""}`,
+      PALESNAKE_INSTALL_DIR: installDir,
+      PALESNAKE_RELEASE_URL: "https://example.invalid/releases/latest/download",
+      PALESNAKE_TEST_RELEASE: releaseDir,
+      PALESNAKE_SKIP_COMPLETIONS: "0",
+    };
     await testInstall({
-      install: () => Bun.spawnSync({
+      install: (overrides = {}) => Bun.spawnSync({
         cmd: ["sh"],
         stdin: Bun.file(installer),
-        env: {
-          ...process.env,
-          PATH: `${mocks}:${process.env.PATH ?? ""}`,
-          PALESNAKE_INSTALL_DIR: installDir,
-          PALESNAKE_RELEASE_URL: "https://example.invalid/releases/latest/download",
-          PALESNAKE_TEST_RELEASE: releaseDir,
-        },
+        env: { ...env, ...overrides },
       }),
       async publish(contents) {
         const digest = createHash("sha256").update(contents).digest("hex");
@@ -61,26 +72,104 @@ cp "$PALESNAKE_TEST_RELEASE/$asset" "$output"
       binary: join(installDir, "palesnake"),
       installDir,
       releaseDir,
+      home,
+      env,
     });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }
 
-test("piped installer installs a release, updates it, and recognizes the same build", async () => {
-  await withRelease(async ({ install, publish, binary, installDir }) => {
+test("piped installer installs a release, updates it, and skips downloading the same build", async () => {
+  await withRelease(async ({ install, publish, binary, installDir, releaseDir }) => {
     await publish("#!/bin/sh\necho first release\n");
-    expect(install().exitCode).toBe(0);
+    const first = install();
+    expect(first.exitCode).toBe(0);
+    expect(first.stderr?.toString()).toContain("Selected Linux (x64)");
+    expect(first.stderr?.toString()).toContain("Downloading palesnake-linux-x64");
+    expect(first.stderr?.toString()).toContain("Verifying SHA-256 checksum");
+    expect(first.stdout?.toString()).toContain("Installed PaleSnake");
     expect(Bun.spawnSync([binary]).stdout.toString().trim()).toBe("first release");
 
     await publish("#!/bin/sh\necho next release\n");
-    expect(install().exitCode).toBe(0);
+    const update = install();
+    expect(update.exitCode).toBe(0);
+    expect(update.stdout?.toString()).toContain("Updated PaleSnake");
     expect(Bun.spawnSync([binary]).stdout.toString().trim()).toBe("next release");
 
+    await rm(join(releaseDir, asset));
     const repeated = install();
     expect(repeated.exitCode).toBe(0);
     expect(repeated.stdout?.toString()).toContain("already up to date");
     expect(await readdir(installDir)).toEqual(["palesnake"]);
+  });
+});
+
+test.skipIf(!Bun.which("zsh"))("zsh loads completion on startup and updates keep one startup hook", async () => {
+  await withRelease(async ({ install, publish, home, env }) => {
+    await publish("#!/bin/sh\necho test release\n");
+    const dotDir = join(home, "zsh config");
+    await mkdir(dotDir);
+    const rc = join(dotDir, ".zshrc");
+    const original = "# My zsh settings\n";
+    await Bun.write(rc, original);
+    const shellEnv = { ...env, SHELL: "/bin/zsh", ZDOTDIR: dotDir };
+
+    expect(install({ SHELL: "/bin/zsh", ZDOTDIR: dotDir, PALESNAKE_SKIP_COMPLETIONS: "1" }).exitCode).toBe(0);
+    expect(await Bun.file(rc).text()).toBe(original);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(install({ SHELL: "/bin/zsh", ZDOTDIR: dotDir }).exitCode).toBe(0);
+    }
+    const settings = await Bun.file(rc).text();
+    expect(settings.startsWith(original)).toBe(true);
+    expect(settings.match(/# PaleSnake zsh completion/g)).toHaveLength(1);
+
+    const zsh = Bun.spawnSync({
+      cmd: ["zsh", "-ic", 'print -r -- "$_comps[palesnake]"'],
+      env: shellEnv,
+    });
+    expect(zsh.exitCode).toBe(0);
+    expect(zsh.stdout.toString().trim()).toBe("_palesnake");
+  });
+});
+
+test.skipIf(!Bun.which("bash"))("Bash completion offers commands, flags, valid providers and session paths", async () => {
+  await withRelease(async ({ install, publish, home, env }) => {
+    await publish("#!/bin/sh\necho test release\n");
+    await Bun.write(join(home, "a session.jsonl"), "");
+    await Bun.write(join(home, "a note.txt"), "");
+    expect(install({ SHELL: "/bin/bash" }).exitCode).toBe(0);
+    expect(await Bun.file(join(home, ".profile")).text()).toContain("# PaleSnake bash completion");
+
+    const bash = Bun.spawnSync({
+      cmd: ["bash", "-ic", `
+        complete -p palesnake >/dev/null || exit 1
+        COMP_WORDS=(palesnake ''); COMP_CWORD=1; _palesnake
+        printf '%s\\n' "\${COMPREPLY[*]}"
+        COMP_WORDS=(palesnake migrate ''); COMP_CWORD=2; _palesnake
+        printf '%s\\n' "\${COMPREPLY[*]}"
+        COMP_WORDS=(palesnake migrate codex ''); COMP_CWORD=3; _palesnake
+        printf '%s\\n' "\${COMPREPLY[*]}"
+        COMP_WORDS=(palesnake migrate codex claude 'a'); COMP_CWORD=4; _palesnake
+        printf '%s\\n' "\${COMPREPLY[*]}"
+      `],
+      cwd: home,
+      env: { ...env, SHELL: "/bin/bash" },
+    });
+    expect(bash.exitCode).toBe(0);
+    expect(bash.stdout.toString().trim().split("\n")).toEqual([
+      "migrate sync -h --help", "codex claude", "claude", "a session.jsonl",
+    ]);
+
+    await publish("#!/bin/sh\nprintf '  palesnake update\\n'\n");
+    expect(install({ SHELL: "/bin/bash" }).exitCode).toBe(0);
+    const newOptions = Bun.spawnSync({
+      cmd: ["bash", "-ic", 'COMP_WORDS=(palesnake up); COMP_CWORD=1; _palesnake; printf "%s\n" "${COMPREPLY[*]}"'],
+      env: { ...env, SHELL: "/bin/bash" },
+    });
+    expect(newOptions.exitCode).toBe(0);
+    expect(newOptions.stdout.toString().trim()).toBe("update");
   });
 });
 
@@ -90,6 +179,7 @@ test("a corrupt or missing release asset leaves the existing executable in place
     await publish(original);
     expect(install().exitCode).toBe(0);
 
+    await publish("#!/bin/sh\necho second release\n");
     const download = join(releaseDir, asset);
     await Bun.write(download, "corrupt download");
     const corrupt = install();
@@ -105,3 +195,42 @@ test("a corrupt or missing release asset leaves the existing executable in place
     expect(await readdir(installDir)).toEqual(["palesnake"]);
   });
 });
+
+test("the compiled update command runs its embedded installer and replaces itself", async () => {
+  await withRelease(async ({ publish, binary, installDir, home, env, releaseDir }) => {
+    await mkdir(installDir);
+    const build = Bun.spawnSync({
+      cmd: [
+        process.execPath, "build", "./main.ts", "--compile", "--asset", "./install.sh",
+        "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--outfile", binary,
+      ],
+      cwd: import.meta.dir,
+    });
+    if (build.exitCode !== 0) throw new Error(build.stderr.toString());
+
+    const unexpectedPath = join(home, "another install");
+    const update = () => Bun.spawnSync({
+      cmd: [binary, "update"],
+      cwd: home,
+      env: { ...env, PALESNAKE_INSTALL_DIR: unexpectedPath },
+    });
+
+    const release = "#!/bin/sh\necho updated release\n";
+    await publish(release);
+    await Bun.write(join(releaseDir, asset), "corrupt version");
+    const corrupt = update();
+    expect(corrupt.exitCode).toBe(1);
+    expect(corrupt.stderr.toString()).toContain("Checksum mismatch");
+    expect(Bun.spawnSync([binary, "--help"]).stdout.toString()).toContain("palesnake update");
+
+    await Bun.write(join(releaseDir, asset), release);
+    const result = update();
+    expect({ exitCode: result.exitCode, stderr: result.stderr.toString() }).toEqual({
+      exitCode: 0,
+      stderr: expect.stringContaining("Verifying SHA-256 checksum"),
+    });
+    expect(result.stdout.toString()).toContain(`Updated PaleSnake at ${binary}.`);
+    expect(Bun.spawnSync([binary]).stdout.toString().trim()).toBe("updated release");
+    expect(await Bun.file(join(unexpectedPath, "palesnake")).exists()).toBe(false);
+  });
+}, 15_000);

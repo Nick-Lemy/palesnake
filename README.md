@@ -19,7 +19,23 @@ export PATH="$HOME/.local/bin:$PATH"
 palesnake --help
 ```
 
-Run the same installer command to update. It checks the download before replacing the existing binary. You can also set `PALESNAKE_INSTALL_DIR` on the `sh` side of the pipe to choose another folder.
+The installer shows download progress in a terminal and checks the download before replacing the existing binary. Set `PALESNAKE_INSTALL_DIR` on the `sh` side of the pipe to choose another folder.
+
+### Update PaleSnake
+
+```sh
+palesnake update
+```
+
+This checks the latest published GitHub release. If a different build is available, it replaces the binary in its current folder. If your installed version is `v0.1.0`, run the install command above once to get a release that includes `update`.
+
+To skip shell completion setup during an update, run `PALESNAKE_SKIP_COMPLETIONS=1 palesnake update`.
+
+### Tab completion
+
+If your default shell is zsh or Bash, the installer sets up Tab completion. Open a new terminal, type `palesnake `, and press Tab. Completion suggests commands, help flags, providers, and `.jsonl` session files.
+
+The installer adds a small block to your shell startup file. To keep your shell files untouched, use `PALESNAKE_SKIP_COMPLETIONS=1` on the `sh` side of the pipe.
 
 ## Migrate a session
 

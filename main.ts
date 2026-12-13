@@ -1,5 +1,7 @@
 import { argv } from "bun";
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 
 import { readCodexSession, generateCodexSession } from "./src/providers/codex";
 
@@ -23,12 +25,37 @@ const providers = {
 
 const usage = `Usage:
   palesnake migrate <source> <destination> <session-path>
+  palesnake update
   palesnake sync <codex|claude>
 
-From a source checkout, use bun main.ts in place of palesnake.`;
+From a source checkout, use bun main.ts for migrate and sync.`;
 
 function isProvider(value: string | undefined): value is Provider {
   return value === "codex" || value === "claude";
+}
+
+async function update(): Promise<number> {
+  if (!Bun.isStandaloneExecutable) {
+    throw new Error("Run palesnake update from an installed binary. Use Git to update a source checkout.");
+  }
+
+  const executable = await realpath(process.execPath);
+  if (basename(executable) !== "palesnake") {
+    throw new Error("The installed executable must be named palesnake. Run install.sh to install it.");
+  }
+
+  const installer = Bun.file(new URL("./install.sh", import.meta.url));
+  if (!(await installer.exists())) {
+    throw new Error("This build is missing its installer. Run install.sh to reinstall PaleSnake.");
+  }
+
+  const result = Bun.spawn(["/bin/sh"], {
+    stdin: new Blob([await installer.arrayBuffer()]),
+    stdout: "inherit",
+    stderr: "inherit",
+    env: { ...process.env, PALESNAKE_INSTALL_DIR: dirname(executable) },
+  });
+  return result.exited;
 }
 
 function printResult(provider: Provider, result: GeneratedSession) {
@@ -60,6 +87,11 @@ async function main() {
 
   if (command === "--help" || command === "-h") {
     console.log(usage);
+    return;
+  }
+
+  if (command === "update" && source === undefined) {
+    process.exitCode = await update();
     return;
   }
 

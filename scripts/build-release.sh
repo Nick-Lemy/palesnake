@@ -6,7 +6,7 @@ cd "$project_dir"
 mkdir -p dist
 
 for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
-  bun build ./main.ts --compile --target="bun-$platform" \
+  bun build ./main.ts --compile --asset ./install.sh --target="bun-$platform" \
     --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
     --outfile "dist/palesnake-$platform"
 done
