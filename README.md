@@ -4,24 +4,35 @@ PaleSnake moves saved coding sessions between Codex and Claude Code. Use it to p
 
 Migration runs locally. PaleSnake creates a new session with a fresh ID and leaves the original file intact. It preserves the conversation and as much of the recorded tool history as each format can carry.
 
-## Get started
+## Install or update
 
-Install [Bun](https://bun.com/) and both coding tools. Check that you can run `codex` and `claude` from your terminal. Use your usual sign-in when you resume the session.
+Once the installer and the first release are published, run this command on macOS or on Linux with glibc. The installer supports ARM64 and x64. The PaleSnake binary includes Bun.
 
 ```sh
-git clone https://github.com/Nick-Lemy/palesnake.git
-cd palesnake
-bun install
+curl -fsSL https://palesnake.lemy.dev/install.sh | sh
 ```
+
+PaleSnake installs to `~/.local/bin`. If your shell cannot find it, add that folder to your `PATH`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+palesnake --help
+```
+
+Run the same installer command to update. It checks the download before replacing the existing binary. You can also set `PALESNAKE_INSTALL_DIR` on the `sh` side of the pipe to choose another folder.
+
+## Migrate a session
+
+Check that you can run `codex` and `claude` from your terminal. Use your usual sign-in when you resume the session.
 
 Wait for the source agent to finish its current turn. Find the session's `.jsonl` file, then run the command for the direction you want.
 
 ```sh
 # Codex to Claude Code
-bun main.ts migrate codex claude "/path/to/codex-session.jsonl"
+palesnake migrate codex claude "/path/to/codex-session.jsonl"
 
 # Claude Code to Codex
-bun main.ts migrate claude codex "/path/to/claude-session.jsonl"
+palesnake migrate claude codex "/path/to/claude-session.jsonl"
 ```
 
 PaleSnake prints the new session ID, the file path, and a resume command. From the original project directory, run the printed `claude --resume` or `codex resume` command.
@@ -57,6 +68,16 @@ The `sync` command creates a sample session for testing. Continuous sync is plan
 
 ## Development
 
+Working from source requires Bun. See the [Bun installation guide](https://bun.com/docs/installation).
+
+```sh
+git clone https://github.com/Nick-Lemy/palesnake.git
+cd palesnake
+bun install
+```
+
+From the checkout, use `bun main.ts` in place of `palesnake` in the examples above.
+
 ```sh
 bunx tsc --noEmit
 bun test
@@ -67,3 +88,15 @@ Live tests check whether both providers can resume a migrated session and recall
 ```sh
 PALESNAKE_LIVE=1 bun test migration.test.ts
 ```
+
+### Publish a release
+
+Build the four standalone binaries and their checksums.
+
+```sh
+bun run build:release
+```
+
+Upload the four `dist/palesnake-*` binaries and `dist/SHA256SUMS` with their original names. The installer uses the latest public release from the [PaleSnake releases page](https://github.com/Nick-Lemy/palesnake/releases).
+
+Serve `install.sh` as a static file at `https://palesnake.lemy.dev/install.sh`. For a different release host or a staging release, set `PALESNAKE_RELEASE_URL` to the HTTPS folder that contains the binaries and `SHA256SUMS`.

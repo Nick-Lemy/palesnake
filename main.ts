@@ -21,6 +21,12 @@ const providers = {
   },
 };
 
+const usage = `Usage:
+  palesnake migrate <source> <destination> <session-path>
+  palesnake sync <codex|claude>
+
+From a source checkout, use bun main.ts in place of palesnake.`;
+
 function isProvider(value: string | undefined): value is Provider {
   return value === "codex" || value === "claude";
 }
@@ -51,6 +57,11 @@ function printResult(provider: Provider, result: GeneratedSession) {
 
 async function main() {
   const [, , command, source, destination, path] = argv;
+
+  if (command === "--help" || command === "-h") {
+    console.log(usage);
+    return;
+  }
 
   // Synthetic session generation
 
@@ -118,13 +129,7 @@ async function main() {
     return;
   }
 
-  console.error(`
-Usage:
-
-  bun main.ts sync <codex|claude>
-
-  bun main.ts migrate <source> <destination> <session-path>
-`);
+  console.error(usage);
 
   process.exitCode = 1;
 }

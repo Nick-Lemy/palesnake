@@ -2,6 +2,9 @@
   "name": "palesnake",
   "module": "main.ts",
   "type": "module",
+  "scripts": {
+    "build:release": "sh scripts/build-release.sh"
+  },
   "devDependencies": {
     "@types/bun": "latest"
   },
