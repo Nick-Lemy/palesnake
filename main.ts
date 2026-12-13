@@ -83,21 +83,22 @@ function printResult(provider: Provider, result: GeneratedSession) {
 }
 
 async function main() {
-  const [, , command, source, destination, path] = argv;
+  const args = argv.slice(2);
+  const [command, source, destination, path] = args;
 
   if (command === "--help" || command === "-h") {
     console.log(usage);
     return;
   }
 
-  if (command === "update" && source === undefined) {
+  if (command === "update" && args.length === 1) {
     process.exitCode = await update();
     return;
   }
 
   // Synthetic session generation
 
-  if (command === "sync" && isProvider(source)) {
+  if (command === "sync" && args.length === 2 && isProvider(source)) {
     const word = source === "codex" ? "Emerald" : "Sapphire";
 
     const timestamp = new Date().toISOString();
@@ -141,6 +142,7 @@ async function main() {
 
   if (
     command === "migrate" &&
+    args.length === 4 &&
     isProvider(source) &&
     isProvider(destination) &&
     source !== destination &&

@@ -13,7 +13,27 @@ step() {
 download() {
   curl -q --fail --show-error --location \
     --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 3 \
+    --speed-limit 1024 --speed-time 30 \
     "$3" --output "$2" -- "$1"
+}
+
+resolve_release_url() {
+  if [ -n "${PALESNAKE_RELEASE_URL:-}" ]; then
+    printf '%s\n' "${PALESNAKE_RELEASE_URL%/}"
+    return
+  fi
+
+  release_root=https://github.com/Nick-Lemy/palesnake/releases
+  latest=$(curl -q --fail --silent --show-error --proto '=https' \
+    --connect-timeout 15 --max-time 30 --retry 3 \
+    --output /dev/null --write-out '%{redirect_url}' "$release_root/latest") ||
+    fail 'Could not find the latest GitHub release.'
+  tag=${latest#"$release_root/tag/"}
+  case "$tag" in
+    ''|.|..|*[!a-zA-Z0-9._-]*) fail 'GitHub did not return a valid PaleSnake release tag.' ;;
+  esac
+  step "Selected release $tag."
+  printf '%s/download/%s\n' "$release_root" "$tag"
 }
 
 write_zsh_completion() {
@@ -121,7 +141,9 @@ BASH
 install_completion() (
   completion_shell=$1
   completion_dir="${XDG_DATA_HOME:-$HOME/.local/share}/palesnake"
+  completion_file="$completion_dir/completion.$completion_shell"
   mkdir -p "$completion_dir" || exit 1
+  [ ! -d "$completion_file" ] || exit 1
   completion_temp=$(mktemp "$completion_dir/.completion.XXXXXXXX") || exit 1
   trap 'rm -f "$completion_temp"' EXIT
 
@@ -129,7 +151,7 @@ install_completion() (
     zsh) write_zsh_completion > "$completion_temp" || exit 1 ;;
     bash) write_bash_completion > "$completion_temp" || exit 1 ;;
   esac
-  mv -f "$completion_temp" "$completion_dir/completion.$completion_shell" || exit 1
+  mv -f "$completion_temp" "$completion_file" || exit 1
 
   if [ "$completion_shell" = zsh ]; then
     zsh_dir=${ZDOTDIR:-$HOME}
@@ -166,7 +188,6 @@ main() {
   esac
 
   asset="palesnake-$platform-$architecture"
-  release_url=${PALESNAKE_RELEASE_URL:-https://github.com/Nick-Lemy/palesnake/releases/latest/download}
   install_dir=${PALESNAKE_INSTALL_DIR:-"${HOME:?Set HOME or PALESNAKE_INSTALL_DIR}/.local/bin"}
   case "$install_dir" in
     /*) ;;
@@ -183,6 +204,7 @@ main() {
     fail 'Install sha256sum or shasum to verify downloads.'
   fi
 
+  release_url=$(resolve_release_url) || exit 1
   mkdir -p "$install_dir" || fail "Could not create $install_dir."
   [ ! -d "$destination" ] || fail "$destination is a directory."
   staging_dir=$(mktemp -d "$install_dir/.palesnake.XXXXXXXX") ||
@@ -191,7 +213,7 @@ main() {
   trap 'exit 1' HUP INT TERM
 
   step 'Fetching release checksums...'
-  download "${release_url%/}/SHA256SUMS" "$staging_dir/SHA256SUMS" --silent ||
+  download "$release_url/SHA256SUMS" "$staging_dir/SHA256SUMS" --silent ||
     fail 'Could not download the release checksums.'
   expected=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print $1 }' "$staging_dir/SHA256SUMS")
   case "$expected" in
@@ -207,7 +229,7 @@ main() {
     progress=--silent
     if [ -t 2 ]; then progress=--progress-bar; fi
     step "Downloading $asset..."
-    download "${release_url%/}/$asset" "$binary" "$progress" || fail "Could not download $asset."
+    download "$release_url/$asset" "$binary" "$progress" || fail "Could not download $asset."
     step 'Verifying SHA-256 checksum...'
     actual=$(checksum "$binary") || fail "Could not verify $asset."
     [ "${actual%% *}" = "$expected" ] || fail "Checksum mismatch for $asset."

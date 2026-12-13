@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 // Providers
 
@@ -290,6 +292,20 @@ export async function readJsonl(path: string): Promise<JsonObject[]> {
   }
 
   return records;
+}
+
+export async function writeSessionFile(path: string, jsonl: string): Promise<void> {
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true });
+  const stagingDirectory = await mkdtemp(join(directory, ".palesnake-"));
+  try {
+    const staged = join(stagingDirectory, "transcript.tmp");
+    await writeFile(staged, jsonl + "\n", { flag: "wx", mode: 0o600 });
+    // Publish a complete file without replacing an existing destination.
+    await link(staged, path);
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true });
+  }
 }
 
 export function parseToolInput(text: string): ToolInput {

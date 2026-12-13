@@ -6,10 +6,10 @@ Migration runs locally. PaleSnake creates a new session with a fresh ID and leav
 
 ## Install or update
 
-Once the installer and the first release are published, run this command on macOS or on Linux with glibc. The installer supports ARM64 and x64. The PaleSnake binary includes Bun.
+Run this command on macOS or on Linux with glibc. The installer supports ARM64 and x64. The PaleSnake binary includes Bun.
 
 ```sh
-curl -fsSL https://palesnake.lemy.dev/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Nick-Lemy/palesnake/main/install.sh | sh
 ```
 
 PaleSnake installs to `~/.local/bin`. If your shell cannot find it, add that folder to your `PATH`.
@@ -40,7 +40,7 @@ To install and enable completion in the same tab, paste this into your default z
 ```sh
 (
   set -o pipefail
-  curl -fsSL https://palesnake.lemy.dev/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/Nick-Lemy/palesnake/main/install.sh | sh
 ) && source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.${SHELL##*/}"
 ```
 
@@ -124,4 +124,4 @@ bun run build:release
 
 Upload the four `dist/palesnake-*` binaries and `dist/SHA256SUMS` with their original names. The installer uses the latest public release from the [PaleSnake releases page](https://github.com/Nick-Lemy/palesnake/releases).
 
-Serve `install.sh` as a static file at `https://palesnake.lemy.dev/install.sh`. For a different release host or a staging release, set `PALESNAKE_RELEASE_URL` to the HTTPS folder that contains the binaries and `SHA256SUMS`.
+You can also serve `install.sh` from a custom domain. For a different release host or a staging release, set `PALESNAKE_RELEASE_URL` to the HTTPS folder that contains the binaries and `SHA256SUMS`.

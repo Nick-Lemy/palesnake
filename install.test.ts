@@ -30,21 +30,35 @@ async function withRelease(testInstall: (fixture: {
 
     await Bun.write(join(mocks, "uname"), `#!/bin/sh
 case "$1" in
-  -s) echo Linux ;;
-  -m) echo x86_64 ;;
+  -s) echo "\${PALESNAKE_TEST_SYSTEM:-Linux}" ;;
+  -m) echo "\${PALESNAKE_TEST_MACHINE:-x86_64}" ;;
   *) exit 1 ;;
 esac
 `);
     await Bun.write(join(mocks, "curl"), `#!/bin/sh
 set -eu
 output=-
+format=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) output=$2; shift ;;
-    https://*) asset=$(basename "$1") ;;
+    --write-out) format=$2; shift ;;
+    https://*) url=$1 ;;
   esac
   shift
 done
+if [ "$format" = '%{redirect_url}' ]; then
+  [ "$url" = https://github.com/Nick-Lemy/palesnake/releases/latest ] || exit 1
+  printf '%s' "$PALESNAKE_TEST_LATEST_REDIRECT"
+  exit
+fi
+if [ -n "\${PALESNAKE_TEST_PINNED_BASE:-}" ]; then
+  case "$url" in
+    "$PALESNAKE_TEST_PINNED_BASE"/*) ;;
+    *) printf 'Unpinned request: %s\\n' "$url" >&2; exit 1 ;;
+  esac
+fi
+asset=$(basename "$url")
 if [ "$output" = - ]; then
   cat "$PALESNAKE_TEST_RELEASE/$asset"
 else
@@ -112,6 +126,46 @@ test("piped installer installs a release, updates it, and skips downloading the 
     expect(repeated.exitCode).toBe(0);
     expect(repeated.stdout?.toString()).toContain("already up to date");
     expect(await readdir(installDir)).toEqual(["palesnake"]);
+  });
+});
+
+test("the default installer fetches the checksum and binary from the same release tag", async () => {
+  await withRelease(async ({ install, publish, binary }) => {
+    const original = "#!/bin/sh\necho pinned release\n";
+    const repository = "https://github.com/Nick-Lemy/palesnake/releases";
+    const defaults = { PALESNAKE_RELEASE_URL: "" };
+    await publish(original);
+
+    const installed = install({
+      ...defaults,
+      PALESNAKE_TEST_LATEST_REDIRECT: `${repository}/tag/v0.1.2`,
+      PALESNAKE_TEST_PINNED_BASE: `${repository}/download/v0.1.2`,
+    });
+    expect(installed.exitCode).toBe(0);
+    expect(await Bun.file(binary).text()).toBe(original);
+
+    const wrongRepository = install({
+      ...defaults,
+      PALESNAKE_TEST_LATEST_REDIRECT: "https://github.com/elsewhere/palesnake/releases/tag/v0.1.2",
+    });
+    expect(wrongRepository.exitCode).toBe(1);
+    expect(wrongRepository.stderr?.toString()).toContain("did not return a valid PaleSnake release tag");
+    expect(await Bun.file(binary).text()).toBe(original);
+  });
+});
+
+test("unsupported operating systems and processors stop before installation", async () => {
+  await withRelease(async ({ install, binary, home }) => {
+    for (const [overrides, error] of [
+      [{ PALESNAKE_TEST_SYSTEM: "FreeBSD" }, "Unsupported operating system"],
+      [{ PALESNAKE_TEST_MACHINE: "i386" }, "Unsupported processor"],
+    ] as const) {
+      const result = install({ ...overrides, SHELL: "/bin/zsh" });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr?.toString()).toContain(error);
+    }
+    expect(await Bun.file(binary).exists()).toBe(false);
+    expect(await Bun.file(join(home, ".zshrc")).exists()).toBe(false);
   });
 });
 

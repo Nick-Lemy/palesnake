@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 import {
   readJsonl,
+  writeSessionFile,
   asObject,
   asString,
   conversationTurns,
@@ -404,12 +404,7 @@ export async function generateCodexSession(
     )
     .join("\n");
 
-  await mkdir(directory, { recursive: true });
-
-  await writeFile(path, jsonl + "\n", {
-    flag: "wx",
-    mode: 0o600,
-  });
+  await writeSessionFile(path, jsonl);
 
   return { id, path, report };
 }

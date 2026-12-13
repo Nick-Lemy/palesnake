@@ -1,11 +1,11 @@
 import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { readCodexSession } from "./src/providers/codex";
 import { readClaudeSession } from "./src/providers/claude";
-import { asObject, isJsonValue, readJsonl } from "./src/types";
+import { asObject, isJsonValue, readJsonl, writeSessionFile } from "./src/types";
 import type { JsonObject, Provider, Session, MessageRole } from "./src/types";
 
 const entrypoint = join(import.meta.dir, "main.ts");
@@ -339,6 +339,29 @@ const directions = [
   ["codex", "claude"],
   ["claude", "codex"],
 ] as const;
+
+test("session writes are private and never replace an existing destination", async () => {
+  await withWorkspace(async ({ cwd }) => {
+    const path = join(cwd, "session.jsonl");
+    await writeSessionFile(path, '{"text":"first transcript"}');
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    await expect(writeSessionFile(path, '{"text":"replacement"}')).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await Bun.file(path).text()).toBe('{"text":"first transcript"}\n');
+    expect(await readdir(cwd)).toEqual(["session.jsonl"]);
+  });
+});
+
+test("invalid CLI arguments do not create destination files", async () => {
+  await withWorkspace(async (ctx) => {
+    const input = await fixture(ctx, "codex", toolConversation);
+    expect(runPaleSnake(ctx, "migrate", "codex", "claude", input.path, "--dry-run").ok).toBe(false);
+    expect(runPaleSnake(ctx, "sync", "codex", "--unexpected").ok).toBe(false);
+    expect(await Bun.file(input.path).text()).toBe(input.original);
+    expect(await readdir(join(ctx.root, "codex"))).toEqual([]);
+    expect(await readdir(join(ctx.root, "claude"))).toEqual([]);
+  });
+});
+
 for (const [source, destination] of directions) {
   test(`${source} -> ${destination}: preserve messages, order, fresh ID and original bytes`, async () => {
     await withWorkspace(async (ctx) => {
@@ -406,6 +429,34 @@ for (const [source, destination] of directions) {
       const result = runPaleSnake(ctx, "migrate", source, destination, input.path);
       expect(result.ok).toBe(false);
       expect(result.stderr).toMatch(/no pending call/i);
+    });
+  });
+
+  test(`${source} -> ${destination}: rejects duplicate calls, compaction, and invalid JSON`, async () => {
+    await withWorkspace(async (ctx) => {
+      const call = source === "codex" ? directCall({ cmd: "pwd" }) : claudeCall({ command: "pwd" });
+      const compacted: JsonObject = source === "codex"
+        ? { type: "compacted" }
+        : { type: "system", subtype: "compact_boundary" };
+      for (const [records, error] of [
+        [[call, call], /duplicate tool call/i],
+        [[compacted], /compacted sessions/i],
+      ] as const) {
+        const input = await fixture(ctx, source, toolConversation, [...records]);
+        const failure = runPaleSnake(ctx, "migrate", source, destination, input.path);
+        expect(failure.ok).toBe(false);
+        expect(failure.stderr).toMatch(error);
+        expect(await Bun.file(input.path).text()).toBe(input.original);
+      }
+
+      const malformed = await fixture(ctx, source, toolConversation);
+      const content = malformed.original + "{invalid json";
+      await Bun.write(malformed.path, content);
+      const failure = runPaleSnake(ctx, "migrate", source, destination, malformed.path);
+      expect(failure.ok).toBe(false);
+      expect(failure.stderr).toMatch(/Invalid JSON at line \d+/);
+      expect(await Bun.file(malformed.path).text()).toBe(content);
+      expect(await readdir(join(ctx.root, destination))).toEqual([]);
     });
   });
 
