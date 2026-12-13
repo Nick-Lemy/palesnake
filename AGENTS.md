@@ -151,3 +151,45 @@ A feature is considered complete when it has been implemented, tested, and valid
 Do not claim support for a feature solely because its types or implementation exist.
 
 Report limitations, unsupported cases, and failed tests clearly.
+
+## Migration Philosophy and Scope Control
+
+PaleSnake prioritizes useful context preservation over perfect compatibility between providers.
+
+Codex and Claude Code are fundamentally different systems. Complete, lossless native translation is not a requirement.
+
+### Migration Strategy
+
+Apply the following strategies in order of preference:
+
+1. Native translation: Convert events into equivalent destination-native records when their semantics and formats are understood.
+2. Semantic preservation: Preserve meaningful operations, inputs, outputs, and errors as clearly identified historical context when native translation is unavailable.
+3. Skip and report: Exclude information that cannot be safely or meaningfully transferred.
+
+### Engineering Constraints
+
+- Do not attempt to support every possible provider event before delivering working functionality.
+- Prioritize common operations and real-world use cases.
+- Implement the simplest reliable solution first.
+- Introduce specialized types and abstractions only when they solve an existing problem.
+- Prefer deterministic translation over AI-assisted translation.
+- Never build a general-purpose interpreter or execution engine solely for migration.
+- Never execute historical commands or scripts during migration.
+- Do not invent missing information or claim unsupported operations succeeded.
+- Avoid failing an entire migration because of an isolated unsupported event when meaningful context can still be preserved safely.
+- Fail explicitly when session integrity cannot be guaranteed.
+- Report degraded, skipped, and unsupported events transparently.
+- Expand compatibility incrementally based on real session samples and demonstrated needs.
+
+### Definition of Successful Migration
+
+A migration is successful when:
+
+- The destination session can be resumed natively.
+- Meaningful conversation and execution history are preserved.
+- The receiving agent has sufficient context to continue the work.
+- Historical operations are not automatically repeated.
+- The original session remains unchanged.
+- Any loss or degradation of information is reported.
+
+Perfect reproduction of provider-specific behavior, metadata, and presentation is not required.
