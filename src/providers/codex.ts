@@ -3,89 +3,158 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
 
-import { toSession } from "../types";
-import type { Session, Message } from "../types";
+import {
+  readJsonl,
+  asObject,
+  asString,
+  validateTextEvents,
+  getProviderVersion,
+} from "../types";
+
+import type {
+  Session,
+  SessionEvent,
+  MessageEvent,
+  GeneratedSession,
+  JsonObject,
+} from "../types";
 
 const codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
 
+// Parser
+
 export async function readCodexSession(path: string): Promise<Session> {
-  const content = await Bun.file(path).text();
+  const records = await readJsonl(path);
 
-  const records = content
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => JSON.parse(line));
+  const metadataRecord = records.find(
+    (record) => record.type === "session_meta",
+  );
 
-  const messages: Message[] = [];
+  const metadata = asObject(metadataRecord?.payload);
+
+  const id = asString(metadata?.id);
+  const cwd = asString(metadata?.cwd);
+
+  if (!metadata || !id || !cwd) {
+    throw new Error("Invalid Codex session metadata.");
+  }
+
+  const events: SessionEvent[] = [];
+
+  let turnId: string | undefined;
 
   for (const record of records) {
+    const payload = asObject(record.payload);
+
     if (record.type === "compacted") {
       throw new Error("Compacted sessions are not supported yet.");
     }
 
-    if (record.type !== "response_item") continue;
+    if (!payload) continue;
 
-    const payload = record.payload;
+    if (record.type === "event_msg") {
+      if (payload.type === "task_started") {
+        turnId = asString(payload.turn_id);
+      }
 
-    if (
-      payload.type === "function_call" ||
-      payload.type === "function_call_output" ||
-      payload.type === "custom_tool_call" ||
-      payload.type === "custom_tool_call_output"
-    ) {
-      throw new Error("Tool calls are not supported yet.");
-    }
-
-    if (payload.type !== "message") continue;
-
-    if (payload.role !== "user" && payload.role !== "assistant") {
       continue;
     }
 
-    const text = payload.content
-      .filter(
-        (item: any) =>
-          item.type === "input_text" || item.type === "output_text",
-      )
-      .map((item: any) => item.text)
-      .join("\n");
+    if (record.type !== "response_item") continue;
 
-    // Exclude known harness-generated messages.
+    // These are not ordinary conversation messages.
+    if (payload.type === "reasoning" || payload.type === "additional_tools") {
+      continue;
+    }
+
+    if (payload.type !== "message") {
+      throw new Error(`Unsupported Codex response item: ${payload.type}`);
+    }
+
+    const role = payload.role;
+
+    if (role !== "user" && role !== "assistant") {
+      continue;
+    }
+
+    if (!Array.isArray(payload.content)) {
+      throw new Error("Invalid Codex message content.");
+    }
+
+    const parts: string[] = [];
+
+    for (const item of payload.content) {
+      const block = asObject(item);
+
+      if (
+        !block ||
+        (block.type !== "input_text" && block.type !== "output_text") ||
+        typeof block.text !== "string"
+      ) {
+        throw new Error("Unsupported Codex content block.");
+      }
+
+      parts.push(block.text);
+    }
+
+    const text = parts.join("\n");
+
     if (
-      payload.role === "user" &&
+      role === "user" &&
       text.trimStart().startsWith("<environment_context>")
     ) {
       continue;
     }
 
-    if (
-      payload.content.some(
-        (item: any) =>
-          item.type !== "input_text" && item.type !== "output_text",
-      )
-    ) {
-      throw new Error("Non-text content is not supported yet.");
-    }
-
     if (!text.trim()) continue;
 
-    messages.push({
-      role: payload.role,
+    const event: MessageEvent = {
+      id: asString(payload.id) ?? randomUUID(),
+      sequence: events.length,
+      timestamp: asString(record.timestamp),
+      turnId,
+      type: "message",
+      role,
       text,
-    });
+    };
+
+    if (payload.phase === "commentary" || payload.phase === "final_answer") {
+      event.phase = payload.phase;
+    }
+
+    events.push(event);
   }
 
-  return toSession(messages);
+  validateTextEvents(events);
+
+  return {
+    id,
+    provider: "codex",
+    providerVersion: asString(metadata.cli_version),
+    workingDirectory: cwd,
+    gitBranch: asString(asObject(metadata.git)?.branch),
+    createdAt: asString(metadata.timestamp),
+    events,
+  };
 }
 
-export async function generateCodexSession(session: Session) {
+// Serializer
+
+export async function generateCodexSession(
+  session: Session,
+): Promise<GeneratedSession> {
+  const messages = validateTextEvents(session.events);
+
   const id = randomUUID();
+  const version = getProviderVersion("codex");
 
   const now = new Date();
   const timestamp = now.toISOString();
   const unixTime = Math.floor(now.getTime() / 1000);
 
-  const [year, month, day] = timestamp.slice(0, 10).split("-");
+  const year = timestamp.slice(0, 4);
+  const month = timestamp.slice(5, 7);
+  const day = timestamp.slice(8, 10);
 
   const directory = join(codexHome, "sessions", year, month, day);
 
@@ -93,16 +162,16 @@ export async function generateCodexSession(session: Session) {
 
   const path = join(directory, filename);
 
-  const events: object[] = [
+  const records: JsonObject[] = [
     {
       type: "session_meta",
       payload: {
         id,
         session_id: id,
         timestamp,
-        cwd: process.cwd(),
+        cwd: session.workingDirectory,
         originator: "codex-tui",
-        cli_version: "0.177.3",
+        cli_version: version,
         source: "cli",
         thread_source: "user",
         model_provider: "openai",
@@ -110,44 +179,53 @@ export async function generateCodexSession(session: Session) {
     },
   ];
 
-  for (const turn of session.turns) {
-    const turnId = randomUUID();
+  let turnId = "";
 
-    events.push(
-      {
-        type: "event_msg",
-        payload: {
-          type: "task_started",
-          turn_id: turnId,
-          started_at: unixTime,
-          model_context_window: 475000,
-          collaboration_mode_kind: "default",
+  for (const message of messages) {
+    if (message.role === "user") {
+      turnId = randomUUID();
+
+      records.push(
+        {
+          type: "event_msg",
+          payload: {
+            type: "task_started",
+            turn_id: turnId,
+            started_at: unixTime,
+            model_context_window: 475000,
+            collaboration_mode_kind: "default",
+          },
         },
-      },
-      {
-        type: "response_item",
-        payload: {
-          type: "message",
-          role: "user",
-          content: [
-            {
-              type: "input_text",
-              text: turn.user,
-            },
-          ],
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: message.text,
+              },
+            ],
+          },
         },
-      },
-      {
-        type: "event_msg",
-        payload: {
-          type: "user_message",
-          message: turn.user,
-          kind: "plain",
-          images: [],
-          local_images: [],
-          text_elements: [],
+        {
+          type: "event_msg",
+          payload: {
+            type: "user_message",
+            message: message.text,
+            kind: "plain",
+            images: [],
+            local_images: [],
+            text_elements: [],
+          },
         },
-      },
+      );
+
+      continue;
+    }
+
+    records.push(
       {
         type: "response_item",
         payload: {
@@ -156,7 +234,7 @@ export async function generateCodexSession(session: Session) {
           content: [
             {
               type: "output_text",
-              text: turn.assistant,
+              text: message.text,
             },
           ],
           phase: "final_answer",
@@ -166,7 +244,7 @@ export async function generateCodexSession(session: Session) {
         type: "event_msg",
         payload: {
           type: "agent_message",
-          message: turn.assistant,
+          message: message.text,
           phase: "final_answer",
         },
       },
@@ -175,19 +253,19 @@ export async function generateCodexSession(session: Session) {
         payload: {
           type: "task_complete",
           turn_id: turnId,
-          last_agent_message: turn.assistant,
+          last_agent_message: message.text,
           completed_at: unixTime,
         },
       },
     );
   }
 
-  const jsonl = events
-    .map((event, ordinal) =>
+  const jsonl = records
+    .map((record, ordinal) =>
       JSON.stringify({
         timestamp,
         ordinal,
-        ...event,
+        ...record,
       }),
     )
     .join("\n");

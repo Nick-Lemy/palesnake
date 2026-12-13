@@ -3,69 +3,92 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir, writeFile, realpath } from "node:fs/promises";
 
-import { toSession } from "../types";
-import type { Session, Message } from "../types";
+import {
+  readJsonl,
+  asObject,
+  asString,
+  validateTextEvents,
+  getProviderVersion,
+} from "../types";
+
+import type {
+  Session,
+  SessionEvent,
+  MessageEvent,
+  GeneratedSession,
+  JsonObject,
+} from "../types";
 
 const claudeHome = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 
+// Parser
+
 export async function readClaudeSession(path: string): Promise<Session> {
-  const content = await Bun.file(path).text();
+  const records = await readJsonl(path);
 
-  const records = content
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => JSON.parse(line));
-
-  const nodes = new Map<string, any>();
+  const nodes = new Map<string, JsonObject>();
 
   for (const record of records) {
-    if (record.uuid) {
-      nodes.set(record.uuid, record);
+    const uuid = asString(record.uuid);
+
+    if (uuid) {
+      nodes.set(uuid, record);
     }
   }
 
-  // Find the latest main conversation message.
   const leaf = [...records]
     .reverse()
     .find(
       (record) =>
         !record.isSidechain &&
-        record.uuid &&
+        typeof record.uuid === "string" &&
         (record.type === "user" || record.type === "assistant"),
     );
 
   if (!leaf) {
-    throw new Error("No conversation found.");
+    throw new Error("No Claude conversation found.");
   }
 
-  // Reconstruct the active conversation chain.
-  const chain: any[] = [];
+  const id = asString(leaf.sessionId);
+  const cwd = asString(leaf.cwd);
+
+  if (!id || !cwd) {
+    throw new Error("Invalid Claude session metadata.");
+  }
+
+  const chain: JsonObject[] = [];
   const visited = new Set<string>();
 
-  let current = leaf;
+  let current: JsonObject | undefined = leaf;
 
   while (current) {
-    if (visited.has(current.uuid)) {
+    const uuid = asString(current.uuid);
+
+    if (!uuid) {
+      throw new Error("Missing message identifier.");
+    }
+
+    if (visited.has(uuid)) {
       throw new Error("Circular message chain detected.");
     }
 
-    visited.add(current.uuid);
+    visited.add(uuid);
     chain.push(current);
 
-    if (!current.parentUuid) break;
+    const parentId = asString(current.parentUuid);
 
-    const parent = nodes.get(current.parentUuid);
+    if (!parentId) break;
 
-    if (!parent) {
-      throw new Error("Broken message chain.");
+    current = nodes.get(parentId);
+
+    if (!current) {
+      throw new Error("Broken Claude message chain.");
     }
-
-    current = parent;
   }
 
   chain.reverse();
 
-  const messages: Message[] = [];
+  const events: SessionEvent[] = [];
 
   for (const record of chain) {
     if (record.isCompactSummary || record.subtype === "compact_boundary") {
@@ -76,7 +99,6 @@ export async function readClaudeSession(path: string): Promise<Session> {
       continue;
     }
 
-    // Exclude local commands and harness messages.
     if (
       record.isMeta ||
       record.rowSource === "harness" ||
@@ -85,48 +107,90 @@ export async function readClaudeSession(path: string): Promise<Session> {
       continue;
     }
 
-    const content = record.message?.content;
+    const message = asObject(record.message);
+    const content = message?.content;
 
     let text = "";
 
     if (typeof content === "string") {
       text = content;
     } else if (Array.isArray(content)) {
-      for (const block of content) {
+      for (const item of content) {
+        const block = asObject(item);
+
+        if (!block) {
+          throw new Error("Invalid Claude content block.");
+        }
+
         if (block.type === "thinking" || block.type === "redacted_thinking") {
           continue;
         }
 
-        if (block.type !== "text") {
-          throw new Error(`Unsupported content block: ${block.type}`);
+        if (block.type !== "text" || typeof block.text !== "string") {
+          throw new Error(`Unsupported Claude content block: ${block.type}`);
         }
 
         text += block.text;
       }
+    } else {
+      throw new Error("Invalid Claude message content.");
     }
 
     if (!text.trim()) continue;
 
-    const previous = messages.at(-1);
+    const previous = events.at(-1);
 
-    // Claude may split an assistant response across records.
-    if (previous?.role === "assistant" && record.type === "assistant") {
+    // Claude can split assistant responses across records.
+    if (
+      previous?.type === "message" &&
+      previous.role === "assistant" &&
+      record.type === "assistant"
+    ) {
       previous.text += "\n" + text;
-    } else {
-      messages.push({
-        role: record.type,
-        text,
-      });
+      continue;
     }
+
+    const event: MessageEvent = {
+      id: asString(record.uuid) ?? randomUUID(),
+      sequence: events.length,
+      timestamp: asString(record.timestamp),
+      parentId: asString(record.parentUuid),
+      turnId: asString(record.turnPromptId),
+      messageGroupId: asString(message?.id),
+      type: "message",
+      role: record.type,
+      text,
+    };
+
+    events.push(event);
   }
 
-  return toSession(messages);
+  validateTextEvents(events);
+
+  return {
+    id,
+    provider: "claude",
+    providerVersion: asString(leaf.version),
+    workingDirectory: cwd,
+    gitBranch: asString(leaf.gitBranch),
+    createdAt: asString(chain[0]?.timestamp),
+    updatedAt: asString(leaf.timestamp),
+    events,
+  };
 }
 
-export async function generateClaudeSession(session: Session) {
+// Serializer
+
+export async function generateClaudeSession(
+  session: Session,
+): Promise<GeneratedSession> {
+  const messages = validateTextEvents(session.events);
+
   const id = randomUUID();
+  const version = getProviderVersion("claude");
   const timestamp = new Date().toISOString();
-  const cwd = await realpath(process.cwd());
+
+  const cwd = await realpath(session.workingDirectory);
 
   const projectDirectory = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
 
@@ -140,11 +204,11 @@ export async function generateClaudeSession(session: Session) {
     entrypoint: "cli",
     cwd,
     sessionId: id,
-    version: "2.1.339",
+    version,
     timestamp,
   };
 
-  const events: object[] = [
+  const records: JsonObject[] = [
     {
       type: "mode",
       mode: "normal",
@@ -153,22 +217,27 @@ export async function generateClaudeSession(session: Session) {
   ];
 
   let parentUuid: string | null = null;
+  let promptIndex = 0;
+  let lastPrompt = "";
 
-  for (const [index, turn] of session.turns.entries()) {
-    const userId = randomUUID();
-    const assistantId = randomUUID();
-    const promptId = randomUUID();
+  for (const message of messages) {
+    const uuid = randomUUID();
 
-    events.push(
-      {
+    if (message.role === "user") {
+      const promptId = randomUUID();
+
+      promptIndex++;
+      lastPrompt = message.text;
+
+      records.push({
         ...common,
         type: "user",
-        uuid: userId,
+        uuid,
         parentUuid,
         promptId,
         message: {
           role: "user",
-          content: turn.user,
+          content: message.text,
         },
         origin: {
           kind: "human",
@@ -177,15 +246,16 @@ export async function generateClaudeSession(session: Session) {
         turnOrigin: "human",
         turnPromptId: promptId,
         turnPosition: {
-          promptIndex: index + 1,
-          turnIndex: index + 1,
+          promptIndex,
+          turnIndex: promptIndex,
         },
-      },
-      {
+      });
+    } else {
+      records.push({
         ...common,
         type: "assistant",
-        uuid: assistantId,
-        parentUuid: userId,
+        uuid,
+        parentUuid,
         session_id: id,
         message: {
           id: `msg_${randomUUID().replaceAll("-", "")}`,
@@ -195,7 +265,7 @@ export async function generateClaudeSession(session: Session) {
           content: [
             {
               type: "text",
-              text: turn.assistant,
+              text: message.text,
             },
           ],
           stop_reason: "end_turn",
@@ -207,24 +277,20 @@ export async function generateClaudeSession(session: Session) {
             cache_read_input_tokens: 0,
           },
         },
-      },
-    );
+      });
+    }
 
-    parentUuid = assistantId;
+    parentUuid = uuid;
   }
 
-  const lastTurn = session.turns.at(-1);
+  records.push({
+    type: "last-prompt",
+    lastPrompt,
+    leafUuid: parentUuid,
+    sessionId: id,
+  });
 
-  if (lastTurn) {
-    events.push({
-      type: "last-prompt",
-      lastPrompt: lastTurn.user,
-      leafUuid: parentUuid,
-      sessionId: id,
-    });
-  }
-
-  const jsonl = events.map((event) => JSON.stringify(event)).join("\n");
+  const jsonl = records.map((record) => JSON.stringify(record)).join("\n");
 
   await mkdir(directory, { recursive: true });
 

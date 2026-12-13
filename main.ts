@@ -1,10 +1,14 @@
 import { argv } from "bun";
-import type { Session } from "./src/types";
+import { randomUUID } from "node:crypto";
+
 import { readCodexSession, generateCodexSession } from "./src/providers/codex";
+
 import {
   readClaudeSession,
   generateClaudeSession,
 } from "./src/providers/claude";
+
+import type { Provider, Session, GeneratedSession } from "./src/types";
 
 const providers = {
   codex: {
@@ -17,60 +21,11 @@ const providers = {
   },
 };
 
-type Provider = keyof typeof providers;
-
-function isProvider(value: unknown): value is Provider {
+function isProvider(value: string | undefined): value is Provider {
   return value === "codex" || value === "claude";
 }
 
-async function main() {
-  const [, , command, source, destination, path] = argv;
-
-  if (command === "sync" && isProvider(source)) {
-    const word = source === "codex" ? "Emerald" : "Sapphire";
-
-    const session: Session = {
-      turns: [
-        {
-          user: `My secret test word is ${word}.`,
-          assistant: `Understood. I will remember ${word}.`,
-        },
-      ],
-    };
-
-    const result = await providers[source].generate(session);
-
-    printResult(source, result);
-    return;
-  }
-
-  if (
-    command !== "migrate" ||
-    !isProvider(source) ||
-    !isProvider(destination) ||
-    source === destination ||
-    !path
-  ) {
-    console.error(
-      "Usage: bun main.ts migrate <codex|claude> <codex|claude> <session-path>",
-    );
-
-    process.exitCode = 1;
-    return;
-  }
-
-  console.log(`PaleSnake: ${source} → ${destination}`);
-
-  const session = await providers[source].read(path);
-
-  console.log(`Found ${session.turns.length} conversation turns.`);
-
-  const result = await providers[destination].generate(session);
-
-  printResult(destination, result);
-}
-
-function printResult(provider: Provider, result: { id: string; path: string }) {
+function printResult(provider: Provider, result: GeneratedSession) {
   console.log("\nSession generated successfully!");
   console.log(`Session ID: ${result.id}`);
   console.log(`Path: ${result.path}`);
@@ -83,10 +38,90 @@ function printResult(provider: Provider, result: { id: string; path: string }) {
   console.log(`\nResume: ${resume}`);
 }
 
+async function main() {
+  const [, , command, source, destination, path] = argv;
+
+  // Synthetic session generation
+
+  if (command === "sync" && isProvider(source)) {
+    const word = source === "codex" ? "Emerald" : "Sapphire";
+
+    const timestamp = new Date().toISOString();
+    const turnId = randomUUID();
+
+    const session: Session = {
+      id: randomUUID(),
+      provider: source,
+      workingDirectory: process.cwd(),
+      createdAt: timestamp,
+
+      events: [
+        {
+          id: randomUUID(),
+          sequence: 0,
+          timestamp,
+          turnId,
+          type: "message",
+          role: "user",
+          text: `My secret test word is ${word}.`,
+        },
+        {
+          id: randomUUID(),
+          sequence: 1,
+          timestamp,
+          turnId,
+          type: "message",
+          role: "assistant",
+          text: `Understood. I will remember ${word}.`,
+        },
+      ],
+    };
+
+    const result = await providers[source].generate(session);
+
+    printResult(source, result);
+    return;
+  }
+
+  // Session migration
+
+  if (
+    command === "migrate" &&
+    isProvider(source) &&
+    isProvider(destination) &&
+    source !== destination &&
+    path
+  ) {
+    console.log(`PaleSnake: ${source} → ${destination}`);
+
+    const session = await providers[source].read(path);
+
+    console.log(`Source session: ${session.id}`);
+    console.log(`Source version: ${session.providerVersion}`);
+    console.log(`Working directory: ${session.workingDirectory}`);
+    console.log(`Events found: ${session.events.length}`);
+
+    const result = await providers[destination].generate(session);
+
+    printResult(destination, result);
+    return;
+  }
+
+  console.error(`
+Usage:
+
+  bun main.ts sync <codex|claude>
+
+  bun main.ts migrate <source> <destination> <session-path>
+`);
+
+  process.exitCode = 1;
+}
+
 try {
   await main();
 } catch (error) {
-  console.error(error instanceof Error ? error.message : error);
+  console.error(error instanceof Error ? error.message : String(error));
 
   process.exitCode = 1;
 }
