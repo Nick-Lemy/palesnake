@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { readCodexSession } from "./src/providers/codex";
 import { readClaudeSession } from "./src/providers/claude";
+import { asObject, isJsonValue, readJsonl } from "./src/types";
 import type { JsonObject, Provider, Session, MessageRole } from "./src/types";
 
 const entrypoint = join(import.meta.dir, "main.ts");
@@ -100,7 +101,7 @@ async function fixture(
   ctx: TestContext,
   provider: Provider,
   messages: TextMessage[],
-  withTool = false,
+  toolRecords: JsonObject[] = [],
 ) {
   const id = randomUUID();
   const timestamp = new Date().toISOString();
@@ -132,7 +133,19 @@ async function fixture(
         ],
       },
     });
+    records.push(codexItem({
+      type: "message",
+      role: "user",
+      internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ["agents_md.instructions", "environments.environment_context"],
+      },
+      content: [
+        { type: "input_text", text: "Synthetic project instructions." },
+        { type: "input_text", text: "<environment_context>synthetic cwd</environment_context>" },
+      ],
+    }));
     let turnId = randomUUID();
+    let insertedTools = false;
     for (const message of messages) {
       if (message.role === "user") {
         turnId = randomUUID();
@@ -141,6 +154,16 @@ async function fixture(
           type: "event_msg",
           payload: { type: "task_started", turn_id: turnId },
         });
+      }
+      if (message.role === "assistant" && !insertedTools) {
+        for (const record of toolRecords) {
+          const payload = asObject(record.payload);
+          records.push({
+            timestamp, ...record,
+            ...(payload?.type === "item_completed" ? { payload: { ...payload, turn_id: turnId } } : {}),
+          });
+        }
+        insertedTools = true;
       }
       records.push({
         timestamp,
@@ -156,17 +179,6 @@ async function fixture(
           ],
         },
       });
-      if (withTool && message.role === "assistant")
-        records.push({
-          timestamp,
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            name: "exec_command",
-            call_id: "call_test",
-            arguments: "{}",
-          },
-        });
       // Replay event duplicates must not become extra messages.
       records.push({
         timestamp,
@@ -185,38 +197,31 @@ async function fixture(
     }
   } else {
     let parentUuid: string | null = null;
-    for (const message of messages) {
+    let insertedTools = false;
+    function append(record: JsonObject) {
       const uuid = randomUUID();
       records.push({
-        timestamp,
-        uuid,
-        parentUuid,
-        sessionId: id,
-        cwd: ctx.cwd,
-        version: "2.1.339",
-        isSidechain: false,
+        timestamp, uuid, parentUuid, sessionId: id, cwd: ctx.cwd,
+        version: "2.1.346", isSidechain: false, ...record,
+      });
+      parentUuid = uuid;
+    }
+    for (const message of messages) {
+      if (message.role === "assistant" && !insertedTools) {
+        for (const record of toolRecords) append(record);
+        insertedTools = true;
+      }
+      append({
         type: message.role,
+        ...(message.role === "user" ? { rowSource: "local", promptSource: "sdk", turnOrigin: "sdk" } : {}),
         message: {
           role: message.role,
           content:
             message.role === "user"
               ? message.text
-              : [
-                  { type: "text", text: message.text },
-                  ...(withTool
-                    ? [
-                        {
-                          type: "tool_use",
-                          id: "toolu_test",
-                          name: "Bash",
-                          input: { command: "pwd" },
-                        },
-                      ]
-                    : []),
-                ],
+              : [{ type: "text", text: message.text }],
         },
       });
-      parentUuid = uuid;
     }
   }
   const path = join(ctx.root, `${id}.jsonl`);
@@ -224,6 +229,87 @@ async function fixture(
     records.map((record) => JSON.stringify(record)).join("\n") + "\n";
   await Bun.write(path, original);
   return { id, path, original };
+}
+
+const toolConversation: TextMessage[] = [
+  { role: "user", text: "Collect the sample output." },
+  { role: "assistant", text: "The operation was recorded." },
+];
+
+function codexItem(payload: JsonObject): JsonObject {
+  return { type: "response_item", payload };
+}
+
+function directCall(args: JsonObject, id = "call_source"): JsonObject {
+  return codexItem({ type: "function_call", name: "exec_command", call_id: id, arguments: JSON.stringify(args) });
+}
+
+function directResult(output: string, code: number, id = "call_source"): JsonObject {
+  return codexItem({
+    type: "function_call_output", call_id: id,
+    output: `Chunk ID: a1b2\nWall time: 0.0002 seconds\nProcess exited with code ${code}\nOutput:\n${output}`,
+  });
+}
+
+function codeMode(ctx: TestContext, script: string, output: string): JsonObject[] {
+  return [
+    codexItem({ type: "custom_tool_call", call_id: "call_cell", name: "exec", input: script, status: "completed" }),
+    {
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: {
+          type: "CommandExecution", id: "exec_underlying", process_id: "11080",
+          command: ["/bin/zsh", "-lc", "pwd"], cwd: `file://${ctx.cwd}`,
+          source: "unified_exec_startup", status: "completed", exit_code: 0,
+          duration: { secs: 0, nanos: 153708 }, aggregated_output: output,
+        },
+      },
+    },
+    codexItem({
+      type: "custom_tool_call_output", call_id: "call_cell",
+      output: [
+        { type: "input_text", text: "Script completed\nWall time 0.0 seconds\nOutput:\n" },
+        { type: "input_text", text: output },
+      ],
+    }),
+  ];
+}
+
+function claudeCall(input: JsonObject, name = "Bash", id = "toolu_source"): JsonObject {
+  return {
+    type: "assistant",
+    message: {
+      id: "msg_tools", role: "assistant",
+      content: [{ type: "tool_use", id, name, input, caller: { type: "direct" } }],
+    },
+  };
+}
+
+function claudeResult(output: string, isError: boolean, id = "toolu_source"): JsonObject {
+  return {
+    type: "user",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: output, is_error: isError }] },
+    toolUseResult: { stdout: isError ? "" : output, stderr: isError ? output : "", interrupted: false },
+  };
+}
+
+async function migrateFixture(ctx: TestContext, source: Provider, records: JsonObject[]) {
+  const destination = source === "codex" ? "claude" : "codex";
+  const input = await fixture(ctx, source, toolConversation, records);
+  const output = requireSuccess(runPaleSnake(ctx, "migrate", source, destination, input.path));
+  const result = generated(output);
+  expect(result.id).not.toBe(input.id);
+  expect(await Bun.file(input.path).text()).toBe(input.original);
+  return { result, output, input, session: await readers[destination](result.path) };
+}
+
+function pairedTool(session: Session) {
+  const call = session.events.find((event) => event.type === "tool_call");
+  const result = session.events.find((event) => event.type === "tool_result");
+  if (!call || !result) throw new Error("Expected a tool call and result.");
+  expect(result.callId).toBe(call.callId);
+  return { call, result };
 }
 
 for (const provider of ["codex", "claude"] as const) {
@@ -294,9 +380,10 @@ for (const [source, destination] of directions) {
     });
   }, 60_000);
 
-  test(`${source} -> ${destination}: reject unsupported tool calls instead of dropping them`, async () => {
+  test(`${source} -> ${destination}: reject calls with missing results`, async () => {
     await withWorkspace(async (ctx) => {
-      const input = await fixture(ctx, source, conversation("TEST"), true);
+      const records = source === "codex" ? [directCall({ cmd: "pwd" })] : [claudeCall({ command: "pwd" })];
+      const input = await fixture(ctx, source, toolConversation, records);
       const result = runPaleSnake(
         ctx,
         "migrate",
@@ -305,10 +392,22 @@ for (const [source, destination] of directions) {
         input.path,
       );
       expect(result.ok).toBe(false);
-      expect(result.stderr).toMatch(/unsupported/i);
+      expect(result.stderr).toMatch(/missing tool result/i);
       expect(await Bun.file(input.path).text()).toBe(input.original);
     });
   }, 60_000);
+
+  test(`${source} -> ${destination}: reject result IDs that do not link to a call`, async () => {
+    await withWorkspace(async (ctx) => {
+      const records = source === "codex"
+        ? [directCall({ cmd: "pwd" }), directResult("recorded", 0, "call_other")]
+        : [claudeCall({ command: "pwd" }), claudeResult("recorded", false, "toolu_other")];
+      const input = await fixture(ctx, source, toolConversation, records);
+      const result = runPaleSnake(ctx, "migrate", source, destination, input.path);
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toMatch(/no pending call/i);
+    });
+  });
 
   test.skipIf(!live)(
     `${source} -> ${destination}: native model recalls migrated history`,
@@ -358,4 +457,207 @@ for (const [source, destination] of directions) {
     },
     240_000,
   );
+
+  test.skipIf(!live)(
+    `${source} -> ${destination}: native model recalls a marker found only in a tool result`,
+    async () => {
+      await withWorkspace(async (ctx) => {
+        const marker = `PS-TOOL-${randomUUID()}`;
+        const records = source === "codex"
+          ? [directCall({ cmd: "pwd" }), directResult(marker, 0)]
+          : [claudeCall({ command: "pwd" }), claudeResult(marker, false)];
+        const { result, output } = await migrateFixture(ctx, source, records);
+        try {
+          expect(output).toContain("1 native, 0 historical, 0 skipped");
+          const prompt = "What exact marker starting with PS-TOOL appeared in the previous shell tool result? Reply with only the marker. Do not use any tools.";
+          if (destination === "codex") {
+            const resultJsonl = requireSuccess(run([
+              "codex", "-a", "never", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+              "resume", "--json", "--ignore-user-config", "--disable", "shell_tool",
+              "--disable", "unified_exec", result.id, prompt,
+            ], ctx, 120_000));
+            const items = resultJsonl.trim().split("\n").flatMap((line) => {
+              const parsed: unknown = JSON.parse(line);
+              const event = isJsonValue(parsed) ? asObject(parsed) : undefined;
+              const item = asObject(event?.item);
+              return event?.type === "item.completed" && item ? [item] : [];
+            });
+            expect(items.filter((item) => item.type !== "agent_message" && item.type !== "reasoning")).toEqual([]);
+            const answer = items.findLast((item) => item.type === "agent_message")?.text;
+            expect(typeof answer === "string" && answer.trim()).toBe(marker);
+          } else {
+            const answer = requireSuccess(run([
+              "claude", "--safe-mode", "--no-session-persistence", "--resume", result.id,
+              "--tools", "", "--output-format", "text", "-p", prompt,
+            ], ctx, 120_000)).trim();
+            expect(answer).toBe(marker);
+          }
+        } finally {
+          await rm(result.path, { force: true });
+        }
+      }, true);
+    },
+    180_000,
+  );
 }
+
+test("Codex direct exec -> Claude Bash preserves failures and parallel pairing without running commands", async () => {
+  await withWorkspace(async (ctx) => {
+    const sentinel = join(ctx.cwd, "command-ran");
+    const command = `touch '${sentinel}'`;
+    const { session, result, output } = await migrateFixture(ctx, "codex", [
+      directCall({ cmd: command }), directCall({ cmd: "pwd" }, "call_parallel"),
+      directResult("second result", 0, "call_parallel"), directResult("recorded stderr", 9),
+    ]);
+    expect(output).toContain("2 native, 0 historical, 0 skipped");
+    expect(session.events.map((event) => event.type)).toEqual([
+      "message", "tool_call", "tool_call", "tool_result", "tool_result", "message",
+    ]);
+    const calls = session.events.filter((event) => event.type === "tool_call");
+    const results = session.events.filter((event) => event.type === "tool_result");
+    expect(calls.map((call) => call.name)).toEqual(["Bash", "Bash"]);
+    expect(calls[0]?.input).toEqual({ format: "json", value: { command } });
+    expect(calls[0]?.callId).not.toBe("call_source");
+    expect(results.map((entry) => entry.callId)).toEqual([calls[1]?.callId ?? "", calls[0]?.callId ?? ""]);
+    expect(results.map((entry) => entry.isError)).toEqual([false, true]);
+    expect(JSON.stringify(results[1]?.output)).toContain("recorded stderr");
+    const rows = await readJsonl(result.path);
+    const assistant = rows.find((row) => asObject(row.message)?.stop_reason === "tool_use");
+    const outputRow = rows.find((row) => row.sourceToolAssistantUUID !== undefined);
+    expect(outputRow?.parentUuid).toBe(assistant?.uuid);
+    expect(outputRow?.origin).toBeUndefined();
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+  });
+});
+
+test("Codex Code Mode -> Claude uses the recorded executor exit status for the captured pwd shape", async () => {
+  await withWorkspace(async (ctx) => {
+    const script = 'text((await tools.exec_command({cmd:"pwd"})).output)\n';
+    const { session, output, input } = await migrateFixture(ctx, "codex", codeMode(ctx, script, `${ctx.cwd}\n`));
+    const original = pairedTool(await readCodexSession(input.path));
+    expect(original.result.exitCode).toBe(0);
+    expect(original.result.durationMs).toBeCloseTo(0.153708);
+    const tool = pairedTool(session);
+    expect(output).toContain("1 native, 0 historical, 0 skipped");
+    expect(tool.call.input).toEqual({ format: "json", value: { command: "pwd" } });
+    expect(tool.result.isError).toBe(false);
+    expect(tool.result.output?.value).toEqual([
+      { type: "text", text: "Script completed\nWall time 0.0 seconds\nOutput:\n" },
+      { type: "text", text: `${ctx.cwd}\n` },
+      { type: "text", text: expect.stringContaining(JSON.stringify(script)) },
+    ]);
+  });
+});
+
+test("Codex Code Mode preserves ambiguous output and complex scripts as ordered assistant history", async () => {
+  await withWorkspace(async (ctx) => {
+    const sentinel = join(ctx.cwd, "cell-ran");
+    const script = `await tools.exec_command({cmd:${JSON.stringify(`touch '${sentinel}'`)}}); text("unrelated");`;
+    const complex = await migrateFixture(ctx, "codex", codeMode(ctx, script, "recorded output"));
+    expect(complex.output).toContain("0 native, 1 historical, 0 skipped");
+    const messages = messagesOf(complex.session);
+    expect(messages.map((message) => message.role)).toEqual(["user", "assistant", "assistant", "assistant"]);
+    expect(messages[1]?.text).toContain(JSON.stringify(script));
+    expect(messages[2]?.text).toContain("recorded output");
+    expect(messages[3]?.text).toBe(toolConversation[1]?.text);
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+
+    const simple = codeMode(ctx, 'text((await tools.exec_command({cmd:"pwd"})).output)', "output without executor evidence");
+    simple.splice(1, 1);
+    const ambiguous = await migrateFixture(ctx, "codex", simple);
+    expect(ambiguous.output).toContain("shell completion status is unavailable");
+    expect(messagesOf(ambiguous.session)[2]?.text).not.toContain('"isError"');
+  });
+});
+
+test("A mixed parallel batch retains call and result order as historical text", async () => {
+  await withWorkspace(async (ctx) => {
+    const { session, output } = await migrateFixture(ctx, "codex", [
+      directCall({ cmd: "pwd" }),
+      directCall({ cmd: "pwd", tty: true }, "call_interactive"),
+      directResult("interactive output", 0, "call_interactive"),
+      directResult("ordinary output", 0),
+    ]);
+    expect(output).toContain("0 native, 2 historical, 0 skipped");
+    const messages = messagesOf(session);
+    expect(messages).toHaveLength(6);
+    expect(messages[1]?.text).toContain('"callId":"call_source"');
+    expect(messages[2]?.text).toContain('"callId":"call_interactive"');
+    expect(messages[3]?.text).toContain("interactive output");
+    expect(messages[4]?.text).toContain("ordinary output");
+  });
+});
+
+test("Claude Bash -> Codex preserves recorded error and both streams without inventing an exit code", async () => {
+  await withWorkspace(async (ctx) => {
+    const sentinel = join(ctx.cwd, "command-ran");
+    const command = `touch '${sentinel}'`;
+    const { session, input, output } = await migrateFixture(ctx, "claude", [
+      claudeCall({ command, description: "Run a sample operation" }),
+      claudeResult("recorded error", true),
+    ]);
+    expect(output).toContain("1 native, 0 historical, 0 skipped");
+    const original = pairedTool(await readClaudeSession(input.path));
+    expect(original.result.stdout).toBe("");
+    expect(original.result.stderr).toBe("recorded error");
+    expect(original.result.exitCode).toBeUndefined();
+    const tool = pairedTool(session);
+    expect(tool.call.callId).not.toBe("toolu_source");
+    expect(tool.call.nativeType).toBe("function_call");
+    expect(tool.call.input).toEqual({ format: "json", value: { cmd: command } });
+    const serialized = JSON.stringify(tool.result.output?.value);
+    expect(tool.result.output?.value).toEqual([
+      { type: "text", text: "recorded error" },
+      { type: "text", text: expect.stringContaining('"isError":true') },
+    ]);
+    expect(serialized).toContain("Run a sample operation");
+    expect(serialized).not.toContain("exitCode");
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+  });
+});
+
+test("Unsupported tools retain options and text, with media and permission omissions reported", async () => {
+  await withWorkspace(async (ctx) => {
+    const codex = await migrateFixture(ctx, "codex", [
+      directCall({ cmd: "pwd", workdir: "/other", yield_time_ms: 5 }),
+      directResult("some output", 0),
+      directCall({ cmd: "pwd", tty: true }, "call_tty"),
+      directResult("interactive output", 0, "call_tty"),
+      codexItem({ type: "function_call", name: "request_permissions", call_id: "call_permissions", arguments: '{"permissions":{"read":["/private"]}}' }),
+      codexItem({ type: "function_call_output", call_id: "call_permissions", output: "permission information" }),
+    ]);
+    expect(codex.output).toContain("0 native, 2 historical, 1 skipped");
+    expect(codex.output.match(/^.*Historical exec_command.*$/gm)).toEqual([
+      "- 2× Historical exec_command: no verified equivalent for this invocation or its options.",
+    ]);
+    const messages = JSON.stringify(messagesOf(codex.session));
+    expect(messages).toContain("/other");
+    expect(messages).toContain("yield_time_ms");
+    expect(messages).not.toContain("permission information");
+
+    const claude = await migrateFixture(ctx, "claude", [
+      claudeCall({ path: "/example", apiKey: "omit-credential-field" }, "mcp__example__fetch"),
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [{
+            type: "tool_result", tool_use_id: "toolu_source", is_error: false,
+            content: [
+              { type: "text", text: "readable part" },
+              { type: "image", source: { type: "base64", data: "omit-image-data" } },
+            ],
+          }],
+        },
+      },
+    ]);
+    expect(claude.output).toContain("0 native, 1 historical, 0 skipped");
+    expect(claude.output).toContain("Omitted 1 non-text or unsupported output block");
+    expect(claude.output).toContain("Omitted private fields");
+    const history = JSON.stringify(messagesOf(claude.session));
+    expect(history).toContain("mcp__example__fetch");
+    expect(history).toContain("readable part");
+    expect(history).not.toContain("omit-image-data");
+    expect(history).not.toContain("omit-credential-field");
+  });
+});

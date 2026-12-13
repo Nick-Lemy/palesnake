@@ -7,14 +7,16 @@ import {
   readJsonl,
   asObject,
   asString,
-  validateTextEvents,
+  conversationTurns,
+  migrationReport,
+  planToolBatch,
+  readToolOutput,
   getProviderVersion,
 } from "../types";
 
 import type {
   Session,
   SessionEvent,
-  MessageEvent,
   GeneratedSession,
   JsonObject,
 } from "../types";
@@ -32,6 +34,7 @@ export async function readClaudeSession(path: string): Promise<Session> {
     const uuid = asString(record.uuid);
 
     if (uuid) {
+      if (nodes.has(uuid)) throw new Error("Duplicate Claude message identifier.");
       nodes.set(uuid, record);
     }
   }
@@ -99,10 +102,12 @@ export async function readClaudeSession(path: string): Promise<Session> {
       continue;
     }
 
+    const sdkPrompt = record.type === "user" &&
+      record.promptSource === "sdk" && record.turnOrigin === "sdk";
     if (
       record.isMeta ||
       record.rowSource === "harness" ||
-      record.rowSource === "local"
+      (record.rowSource === "local" && !sdkPrompt)
     ) {
       continue;
     }
@@ -110,11 +115,50 @@ export async function readClaudeSession(path: string): Promise<Session> {
     const message = asObject(record.message);
     const content = message?.content;
 
+    const uuid = asString(record.uuid) ?? randomUUID();
+    const base = {
+      timestamp: asString(record.timestamp),
+      parentId: asString(record.parentUuid),
+      turnId: asString(record.turnPromptId),
+      messageGroupId: asString(message?.id) ?? uuid,
+    };
+    const role = record.type;
+    if (message?.role !== undefined && message.role !== role) {
+      throw new Error("Claude message role does not match its record.");
+    }
+    let blockIndex = 0;
+    const eventBase = () => ({
+      ...base,
+      id: blockIndex === 0 ? uuid : `${uuid}:${blockIndex}`,
+      sequence: events.length,
+    });
     let text = "";
+    function flushText() {
+      if (text.trim()) {
+        const previous = events.at(-1);
+        if (
+          previous?.type === "message" && previous.role === "assistant" &&
+          role === "assistant" && previous.messageGroupId === base.messageGroupId
+        ) {
+          previous.text += "\n" + text;
+        } else {
+          events.push({
+            ...eventBase(),
+            type: "message",
+            role,
+            text,
+            phase: role === "assistant" && message?.stop_reason === "tool_use" ? "commentary" : undefined,
+          });
+        }
+        blockIndex++;
+      }
+      text = "";
+    }
 
     if (typeof content === "string") {
       text = content;
     } else if (Array.isArray(content)) {
+      const resultCount = content.filter((item) => asObject(item)?.type === "tool_result").length;
       for (const item of content) {
         const block = asObject(item);
 
@@ -126,46 +170,59 @@ export async function readClaudeSession(path: string): Promise<Session> {
           continue;
         }
 
-        if (block.type !== "text" || typeof block.text !== "string") {
-          throw new Error(`Unsupported Claude content block: ${block.type}`);
+        if (block.type === "text") {
+          if (typeof block.text !== "string") throw new Error("Invalid Claude text block.");
+          text += block.text;
+          continue;
         }
-
-        text += block.text;
+        flushText();
+        const event = eventBase();
+        blockIndex++;
+        if (block.type === "tool_use") {
+          const callId = asString(block.id);
+          const name = asString(block.name);
+          const input = asObject(block.input);
+          const caller = asString(asObject(block.caller)?.type);
+          if (role !== "assistant" || !callId || !name || !input || (block.caller != null && !caller)) {
+            throw new Error("Invalid Claude tool call.");
+          }
+          events.push({
+            ...event, type: "tool_call", nativeType: "tool_use", callId, name,
+            input: { format: "json", value: input },
+            nativeExtras: caller ? { callerType: caller } : undefined,
+          });
+        } else if (block.type === "tool_result") {
+          const callId = asString(block.tool_use_id);
+          if (role !== "user" || !callId || (block.is_error !== undefined && typeof block.is_error !== "boolean")) {
+            throw new Error("Invalid Claude tool result.");
+          }
+          const details = resultCount === 1 ? asObject(record.toolUseResult) : undefined;
+          const interrupted = details?.interrupted;
+          events.push({
+            ...event, type: "tool_result", nativeType: "tool_result", callId,
+            ...readToolOutput(block.content, "text"),
+            isError: block.is_error,
+            exitCode: typeof details?.exitCode === "number" && Number.isSafeInteger(details.exitCode) ? details.exitCode : undefined,
+            stdout: asString(details?.stdout),
+            stderr: asString(details?.stderr),
+            nativeExtras: typeof interrupted === "boolean" ? { interrupted } : undefined,
+          });
+        } else {
+          if (typeof block.type !== "string") throw new Error("Invalid Claude content block type.");
+          events.push({
+            ...event, type: "unsupported", originalType: block.type,
+            reason: "unrecognized or non-text Claude content block",
+          });
+        }
       }
     } else {
       throw new Error("Invalid Claude message content.");
     }
 
-    if (!text.trim()) continue;
-
-    const previous = events.at(-1);
-
-    // Claude can split assistant responses across records.
-    if (
-      previous?.type === "message" &&
-      previous.role === "assistant" &&
-      record.type === "assistant"
-    ) {
-      previous.text += "\n" + text;
-      continue;
-    }
-
-    const event: MessageEvent = {
-      id: asString(record.uuid) ?? randomUUID(),
-      sequence: events.length,
-      timestamp: asString(record.timestamp),
-      parentId: asString(record.parentUuid),
-      turnId: asString(record.turnPromptId),
-      messageGroupId: asString(message?.id),
-      type: "message",
-      role: record.type,
-      text,
-    };
-
-    events.push(event);
+    flushText();
   }
 
-  validateTextEvents(events);
+  conversationTurns(events);
 
   return {
     id,
@@ -184,7 +241,8 @@ export async function readClaudeSession(path: string): Promise<Session> {
 export async function generateClaudeSession(
   session: Session,
 ): Promise<GeneratedSession> {
-  const messages = validateTextEvents(session.events);
+  const { turns, skipped } = conversationTurns(session.events);
+  const report = migrationReport(skipped);
 
   const id = randomUUID();
   const version = getProviderVersion("claude");
@@ -220,67 +278,103 @@ export async function generateClaudeSession(
   let promptIndex = 0;
   let lastPrompt = "";
 
-  for (const message of messages) {
+  function appendAssistant(
+    content: JsonObject[],
+    stopReason: "tool_use" | "end_turn" | null,
+    timestamp: string | undefined,
+  ) {
     const uuid = randomUUID();
-
-    if (message.role === "user") {
-      const promptId = randomUUID();
-
-      promptIndex++;
-      lastPrompt = message.text;
-
-      records.push({
-        ...common,
-        type: "user",
-        uuid,
-        parentUuid,
-        promptId,
-        message: {
-          role: "user",
-          content: message.text,
-        },
-        origin: {
-          kind: "human",
-        },
-        promptSource: "typed",
-        turnOrigin: "human",
-        turnPromptId: promptId,
-        turnPosition: {
-          promptIndex,
-          turnIndex: promptIndex,
-        },
-      });
-    } else {
-      records.push({
-        ...common,
-        type: "assistant",
-        uuid,
-        parentUuid,
-        session_id: id,
-        message: {
-          id: `msg_${randomUUID().replaceAll("-", "")}`,
-          type: "message",
-          role: "assistant",
-          model: "claude-opus-5-5",
-          content: [
-            {
-              type: "text",
-              text: message.text,
-            },
-          ],
-          stop_reason: "end_turn",
-          stop_sequence: null,
-          usage: {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-          },
-        },
-      });
-    }
-
+    records.push({
+      ...common,
+      timestamp: timestamp ?? common.timestamp,
+      type: "assistant",
+      uuid,
+      parentUuid,
+      session_id: id,
+      message: {
+        id: `msg_${randomUUID().replaceAll("-", "")}`,
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content,
+        stop_reason: stopReason,
+        stop_sequence: null,
+      },
+    });
     parentUuid = uuid;
+    return uuid;
+  }
+
+  for (const { prompt, items, final } of turns) {
+    const uuid = randomUUID();
+    const promptId = randomUUID();
+    promptIndex++;
+    lastPrompt = prompt.text;
+
+    records.push({
+      ...common,
+      timestamp: prompt.timestamp ?? timestamp,
+      type: "user",
+      uuid,
+      parentUuid,
+      promptId,
+      message: {
+        role: "user",
+        content: prompt.text,
+      },
+      origin: {
+        kind: "human",
+      },
+      promptSource: "typed",
+      turnOrigin: "human",
+      turnPromptId: promptId,
+      turnPosition: {
+        promptIndex,
+        turnIndex: promptIndex,
+      },
+    });
+    parentUuid = uuid;
+    for (const item of items) {
+      if (item.type === "message") {
+        appendAssistant([{ type: "text", text: item.text }], null, item.timestamp);
+        continue;
+      }
+      const planned = planToolBatch(item, session.provider, "claude", report);
+      const calls: JsonObject[] = [];
+      const results: JsonObject[] = [];
+      let callTime: string | undefined;
+      let resultTime: string | undefined;
+      for (const event of planned) {
+        if (event.type === "message") {
+          appendAssistant([{ type: "text", text: event.text }], null, event.timestamp);
+          continue;
+        }
+        const toolId = `toolu_${event.id}`;
+        if (event.type === "call") {
+          callTime ??= event.source.timestamp;
+          calls.push({ type: "tool_use", id: toolId, name: "Bash", input: event.tool.input });
+          continue;
+        }
+        resultTime ??= event.source.timestamp;
+        const output = event.tool.output;
+        const content = output.format === "blocks" ? output.value.map((block) => ({ ...block }))
+          : [{ type: "text", text: output.value }];
+        content.push({ type: "text", text: `PaleSnake recorded shell metadata: ${event.tool.provenance}` });
+        const isError = event.tool.isError;
+        if (isError === undefined) throw new Error("Missing status for native Claude tool result.");
+        results.push({ type: "tool_result", tool_use_id: toolId, content, is_error: isError });
+      }
+      if (!calls.length) continue;
+      const assistantUuid = appendAssistant(calls, "tool_use", callTime);
+      const resultUuid = randomUUID();
+      records.push({
+        ...common, timestamp: resultTime ?? timestamp, type: "user", uuid: resultUuid,
+        parentUuid: assistantUuid, sourceToolAssistantUUID: assistantUuid,
+        message: { role: "user", content: results },
+      });
+      parentUuid = resultUuid;
+    }
+    appendAssistant([{ type: "text", text: final.text }], "end_turn", final.timestamp);
   }
 
   records.push({
@@ -299,5 +393,5 @@ export async function generateClaudeSession(
     mode: 0o600,
   });
 
-  return { id, path };
+  return { id, path, report };
 }

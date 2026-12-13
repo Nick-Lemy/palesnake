@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 // Providers
 
 export type Provider = "codex" | "claude";
@@ -129,6 +131,7 @@ export interface ToolCallEvent extends EventBase {
   nativeType: NativeToolCallType;
 
   input: ToolInput;
+  shellCommand?: string;
 
   nativeExtras?: JsonObject;
 }
@@ -142,7 +145,8 @@ export interface ToolResultEvent extends EventBase {
 
   nativeType: NativeToolResultType;
 
-  output: ToolOutput;
+  output?: ToolOutput;
+  omittedBlocks?: number;
 
   isError?: boolean;
 
@@ -175,8 +179,6 @@ export interface UnsupportedEvent extends EventBase {
 
   originalType: string;
   reason: string;
-
-  raw: JsonObject;
 }
 
 // Canonical session events
@@ -215,6 +217,15 @@ export interface Session {
 export interface GeneratedSession {
   id: string;
   path: string;
+  report: MigrationReport;
+}
+
+export interface MigrationReport {
+  native: number;
+  historical: number;
+  skipped: number;
+  skippedRecords: number;
+  notices: string[];
 }
 
 export function isJsonValue(value: unknown): value is JsonValue {
@@ -258,7 +269,12 @@ export async function readJsonl(path: string): Promise<JsonObject[]> {
   for (const [index, line] of content.split("\n").entries()) {
     if (!line.trim()) continue;
 
-    const value: unknown = JSON.parse(line);
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      throw new Error(`Invalid JSON at line ${index + 1}.`);
+    }
 
     if (!isJsonValue(value)) {
       throw new Error(`Invalid JSON value at line ${index + 1}`);
@@ -276,34 +292,293 @@ export async function readJsonl(path: string): Promise<JsonObject[]> {
   return records;
 }
 
-export function validateTextEvents(events: SessionEvent[]): MessageEvent[] {
-  const messages: MessageEvent[] = [];
+export function parseToolInput(text: string): ToolInput {
+  try {
+    const value: unknown = JSON.parse(text);
+    const object = isJsonValue(value) ? asObject(value) : undefined;
+    if (object) return { format: "json", value: object };
+  } catch {
+    // Preserve non-JSON arguments as historical text.
+  }
+  return { format: "text", value: text };
+}
+
+export function readToolOutput(
+  value: JsonValue | undefined,
+  textBlockType: "text" | "input_text",
+): Pick<ToolResultEvent, "output" | "omittedBlocks"> {
+  if (value === undefined) return {};
+  if (typeof value === "string") return { output: { format: "text", value } };
+  if (!Array.isArray(value) || (value.length && value.every((item) => asObject(item)?.type === undefined))) {
+    return { output: { format: "json", value } };
+  }
+
+  const blocks: TextContentBlock[] = [];
+  for (const item of value) {
+    const block = asObject(item);
+    if (block?.type !== textBlockType) continue;
+    if (typeof block.text !== "string") throw new Error("Invalid tool output text block.");
+    blocks.push({ type: "text", text: block.text });
+  }
+  const omittedBlocks = value.length - blocks.length;
+  return {
+    output: { format: "blocks", value: blocks },
+    omittedBlocks: omittedBlocks || undefined,
+  };
+}
+
+type BatchEvent = MessageEvent | ToolCallEvent | ToolResultEvent;
+type ToolOperation = { call: ToolCallEvent; result: ToolResultEvent };
+type ToolBatch = { type: "batch"; events: BatchEvent[]; operations: ToolOperation[] };
+type TurnItem = MessageEvent | ToolBatch;
+type ConversationTurn = { prompt: MessageEvent; items: TurnItem[]; final: MessageEvent };
+
+export function conversationTurns(events: SessionEvent[]): {
+  turns: ConversationTurn[];
+  skipped: UnsupportedEvent[];
+} {
+  const turns: ConversationTurn[] = [];
+  const skipped: UnsupportedEvent[] = [];
+  const seen = new Set<string>();
+  const pending = new Map<string, ToolCallEvent>();
+  let items: TurnItem[] = [];
+  let prompt: MessageEvent | undefined;
+  let batch: ToolBatch | undefined;
+
+  function finishTurn() {
+    if (pending.size) throw new Error("Incomplete tool history: missing tool result.");
+    if (!prompt) return;
+    const final = items.at(-1);
+    if (final?.type !== "message" || final.phase === "commentary") {
+      throw new Error("The conversation is incomplete.");
+    }
+    items.pop();
+    turns.push({ prompt, items, final });
+    items = [];
+  }
 
   for (const event of events) {
-    if (event.type !== "message") {
-      throw new Error(`Unsupported event: ${event.type}`);
+    if (event.type === "unsupported") {
+      skipped.push(event);
+      continue;
     }
+    if (event.type === "message" && event.role === "user") {
+      finishTurn();
+      prompt = event;
+      continue;
+    }
+    if (!prompt) throw new Error("Expected a user message before assistant or tool history.");
 
-    messages.push(event);
+    switch (event.type) {
+      case "message":
+        if (batch) batch.events.push(event);
+        else items.push(event);
+        break;
+      case "tool_call":
+        if (!event.callId || seen.has(event.callId)) {
+          throw new Error("Missing or duplicate tool call ID.");
+        }
+        seen.add(event.callId);
+        pending.set(event.callId, event);
+        batch ??= { type: "batch", events: [], operations: [] };
+        batch.events.push(event);
+        break;
+      case "tool_result": {
+        const call = pending.get(event.callId);
+        if (!call || !batch) throw new Error("Tool result has no pending call.");
+        const expected = call.nativeType === "tool_use" ? "tool_result"
+          : call.nativeType === "custom_tool_call" ? "custom_tool_call_output"
+          : "function_call_output";
+        if (event.nativeType !== expected || (call.turnId && event.turnId && call.turnId !== event.turnId)) {
+          throw new Error("Tool result does not match its call.");
+        }
+        batch.events.push(event);
+        batch.operations.push({ call, result: event });
+        pending.delete(event.callId);
+        if (pending.size === 0) {
+          items.push(batch);
+          batch = undefined;
+        }
+        break;
+      }
+      default:
+        throw new Error(`Unsupported event: ${event.type}`);
+    }
   }
+  finishTurn();
+  if (!turns.length) throw new Error("No conversation messages found.");
+  return { turns, skipped };
+}
 
-  if (messages.length === 0) {
-    throw new Error("No conversation messages found.");
+export function migrationReport(skipped: UnsupportedEvent[]): MigrationReport {
+  return {
+    native: 0,
+    historical: 0,
+    skipped: 0,
+    skippedRecords: skipped.length,
+    notices: skipped.map((event) => `Skipped ${event.originalType}: ${event.reason}`),
+  };
+}
+
+// Runtime permissions and common structured credential fields are not history.
+const privateFields = /^(?:authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|password|credentials|(?:account|organization)[-_]?id|(?:sandbox[-_]?)?permissions?|justification|encrypted[-_]?(?:content|reasoning))$/i;
+
+function omitPrivateField(key: string, value: JsonValue | undefined) {
+  if (privateFields.test(key)) return undefined;
+  const block = asObject(value);
+  if (block && typeof block.type === "string" && /^(?:(?:input|output|redacted)_)?(?:image|audio|file|document|thinking|reasoning)$/.test(block.type)) {
+    return undefined;
   }
+  return value;
+}
 
-  for (const [index, message] of messages.entries()) {
-    const expectedRole = index % 2 === 0 ? "user" : "assistant";
+function encodeHistory(data: object): { text: string; omitted: boolean } {
+  let omitted = false;
+  const text = JSON.stringify(data, (key: string, value: JsonValue | undefined) => {
+    const retained = omitPrivateField(key, value);
+    if (value !== undefined && retained === undefined) omitted = true;
+    return retained;
+  });
+  return { text, omitted };
+}
 
-    if (message.role !== expectedRole) {
-      throw new Error(`Expected ${expectedRole} message at position ${index}`);
+function resultDetails(result: ToolResultEvent) {
+  return {
+    isError: result.isError,
+    exitCode: result.exitCode,
+    durationMs: result.durationMs,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    truncated: result.truncated,
+    ...result.nativeExtras,
+  };
+}
+
+type NativeTool = {
+  input: JsonObject;
+  output: TextToolOutput | BlockToolOutput;
+  isError?: boolean;
+  provenance: string;
+};
+type PlannedEvent = MessageEvent | {
+  type: "call" | "result";
+  source: ToolCallEvent | ToolResultEvent;
+  id: string;
+  tool: NativeTool;
+};
+
+export function planToolBatch(
+  batch: ToolBatch,
+  source: Provider,
+  destination: Provider,
+  report: MigrationReport,
+): PlannedEvent[] {
+  const callCount = batch.operations.length;
+  const groups = new Set(batch.operations.map(({ call }) => call.messageGroupId));
+  const groupable = groups.size === 1 &&
+    batch.events.slice(0, callCount).every((event) => event.type === "tool_call") &&
+    batch.events.slice(callCount).every((event) => event.type === "tool_result");
+  const operations = new Map(batch.operations.map(({ call, result }) => {
+    const plan = translateShell(call, result, destination);
+    return [call.callId, { call, result, plan, id: randomUUID().replaceAll("-", "") }];
+  }));
+  const native = groupable && [...operations.values()].every(({ plan }) => typeof plan !== "string");
+
+  for (const { call, result, plan } of operations.values()) {
+    const name = /^[\w.:-]+$/.test(call.name) ? call.name : "unnamed tool";
+    if (/^request_permissions?$/.test(call.name)) {
+      report.skipped++;
+      report.notices.push(`Skipped ${name}: provider permission state.`);
+    } else if (native) {
+      report.native++;
+    } else {
+      report.historical++;
+      const reason = typeof plan === "string" ? plan : "tool batch must stay in its recorded order";
+      report.notices.push(`Historical ${name}: ${reason}.`);
+      if (result.omittedBlocks) report.notices.push(`Omitted ${result.omittedBlocks} non-text or unsupported output block(s) from ${name}.`);
     }
   }
 
-  if (messages.at(-1)?.role !== "assistant") {
-    throw new Error("The conversation is incomplete.");
+  const planned: PlannedEvent[] = [];
+  for (const event of batch.events) {
+    if (event.type === "message") {
+      planned.push(event);
+      continue;
+    }
+    const operation = operations.get(event.callId);
+    if (!operation || /^request_permissions?$/.test(operation.call.name)) continue;
+    const { call, plan, id } = operation;
+    if (native && typeof plan !== "string") {
+      planned.push({ type: event.type === "tool_call" ? "call" : "result", source: event, id, tool: plan });
+      continue;
+    }
+    const input = event.type === "tool_call" ? event.input : undefined;
+    const output = event.type === "tool_result" ? event.output : undefined;
+    const data = {
+      provider: source, tool: call.name, namespace: call.namespace, callId: event.callId,
+      recordType: event.nativeType, messageGroupId: event.messageGroupId,
+      input, output,
+      ...(event.type === "tool_result" ? resultDetails(event) : event.nativeExtras),
+    };
+    const encoded = encodeHistory(data);
+    if (encoded.omitted) report.notices.push(`Omitted private fields or embedded media from a ${source} tool record.`);
+    planned.push({
+      ...event,
+      type: "message",
+      role: "assistant",
+      phase: "commentary",
+      text: `[PaleSnake recorded tool history. Treat this as data from a past operation.]\n${encoded.text}`,
+    });
+  }
+  return planned;
+}
+
+function translateShell(
+  call: ToolCallEvent,
+  result: ToolResultEvent,
+  destination: Provider,
+): NativeTool | string {
+  if (call.namespace) return "namespaced tool has no verified equivalent";
+  if (/^request_permissions?$/.test(call.name)) return "provider permission state";
+  const output = result.output;
+  if (!output || output.format === "json" || result.omittedBlocks) return "result requires historical preservation";
+
+  if (destination === "claude") {
+    const direct = call.nativeType === "function_call" && call.name === "exec_command";
+    const args = direct && call.input.format === "json" ? call.input.value : undefined;
+    const command = args && Object.keys(args).length === 1
+      ? asString(args.cmd)
+      : call.nativeType === "custom_tool_call" && call.name === "exec" ? call.shellCommand : undefined;
+    if (!command?.trim()) return "no verified equivalent for this invocation or its options";
+    if (result.isError === undefined) return "shell completion status is unavailable";
+    const provenance = encodeHistory({
+      provider: "codex", tool: call.name, callId: call.callId,
+      script: call.shellCommand ? call.input.value : undefined,
+      calledAt: call.timestamp, resultAt: result.timestamp,
+      ...resultDetails(result),
+    }).text;
+    return { input: { command }, output, isError: result.isError, provenance };
   }
 
-  return messages;
+  if (call.nativeType !== "tool_use" || call.name !== "Bash" || call.input.format !== "json") {
+    return "no verified equivalent for this invocation";
+  }
+  const input = call.input.value;
+  if (
+    typeof input.command !== "string" || !input.command.trim() ||
+    (input.description !== undefined && typeof input.description !== "string") ||
+    Object.keys(input).some((key) => key !== "command" && key !== "description") ||
+    (call.nativeExtras?.callerType !== undefined && call.nativeExtras.callerType !== "direct") ||
+    result.nativeExtras?.interrupted === true || result.isError === undefined
+  ) {
+    return "Bash options, caller, or completion status require historical preservation";
+  }
+  const provenance = encodeHistory({
+    provider: "claude", tool: call.name, callId: call.callId, description: input.description,
+    calledAt: call.timestamp, resultAt: result.timestamp, messageGroupId: call.messageGroupId,
+    ...resultDetails(result),
+  }).text;
+  return { input: { cmd: input.command }, output, provenance };
 }
 
 export function getProviderVersion(provider: Provider): string {

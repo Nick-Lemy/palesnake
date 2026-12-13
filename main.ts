@@ -29,6 +29,17 @@ function printResult(provider: Provider, result: GeneratedSession) {
   console.log("\nSession generated successfully!");
   console.log(`Session ID: ${result.id}`);
   console.log(`Path: ${result.path}`);
+  const { native, historical, skipped, skippedRecords, notices } = result.report;
+  console.log(`Tool migration: ${native} native, ${historical} historical, ${skipped} skipped.`);
+  if (skippedRecords) console.log(`Other records skipped: ${skippedRecords}`);
+  const noticeCounts = new Map<string, number>();
+  for (const notice of notices) {
+    const line = notice.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+    noticeCounts.set(line, (noticeCounts.get(line) ?? 0) + 1);
+  }
+  for (const [notice, count] of noticeCounts) {
+    console.log(count === 1 ? `- ${notice}` : `- ${count}× ${notice}`);
+  }
 
   const resume =
     provider === "codex"
