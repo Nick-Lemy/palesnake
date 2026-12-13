@@ -1,56 +1,18 @@
 # PaleSnake
 
-PaleSnake moves saved coding sessions between Codex and Claude Code. Use it to pick up a conversation in the other tool's CLI.
+Move a saved coding session between Codex and Claude Code and pick up in the other CLI. PaleSnake runs locally and creates a new session ID. Your original transcript stays intact.
 
-Migration runs locally. PaleSnake creates a new session with a fresh ID and leaves the original file intact. It preserves the conversation and as much of the recorded tool history as each format can carry.
-
-## Install or update
-
-Run this command on macOS or on Linux with glibc. The installer supports ARM64 and x64. The PaleSnake binary includes Bun.
+## Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Nick-Lemy/palesnake/main/install.sh | sh
 ```
 
-PaleSnake installs to `~/.local/bin`. If your shell cannot find it, add that folder to your `PATH`.
+Supports macOS and Linux with glibc on ARM64 and x64. The binary includes Bun and installs to `~/.local/bin`. Add that folder to your `PATH` if your shell cannot find `palesnake`. Direct downloads are on the [releases page](https://github.com/Nick-Lemy/palesnake/releases).
 
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-palesnake --help
-```
+## Usage
 
-The installer shows download progress in a terminal and checks the download before replacing the existing binary. Set `PALESNAKE_INSTALL_DIR` on the `sh` side of the pipe to choose another folder.
-
-### Update PaleSnake
-
-```sh
-palesnake update
-```
-
-This checks the latest published GitHub release. If a different build is available, it replaces the binary in its current folder. If your installed version is `v0.1.0`, run the install command above once to get a release that includes `update`.
-
-To skip shell completion setup during an update, run `PALESNAKE_SKIP_COMPLETIONS=1 palesnake update`.
-
-### Tab completion
-
-If your default shell is zsh or Bash, the installer sets up Tab completion for new terminals. Type `palesnake ` and press Tab to see commands, help flags, providers, and `.jsonl` session files.
-
-To install and enable completion in the same tab, paste this into your default zsh or Bash shell. The installer runs in a separate shell. The last line loads completion into your current shell after a successful install.
-
-```sh
-(
-  set -o pipefail
-  curl -fsSL https://raw.githubusercontent.com/Nick-Lemy/palesnake/main/install.sh | sh
-) && source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.${SHELL##*/}"
-```
-
-The installer adds a small block to your shell startup file. To keep your shell files untouched, use `PALESNAKE_SKIP_COMPLETIONS=1` on the `sh` side of the pipe.
-
-## Migrate a session
-
-Check that you can run `codex` and `claude` from your terminal. Use your usual sign-in when you resume the session.
-
-Wait for the source agent to finish its current turn. Find the session's `.jsonl` file, then run the command for the direction you want.
+Make sure `codex` and `claude` are available in your terminal. Wait for the current turn to finish, then pass the saved `.jsonl` file to PaleSnake.
 
 ```sh
 # Codex to Claude Code
@@ -60,68 +22,55 @@ palesnake migrate codex claude "/path/to/codex-session.jsonl"
 palesnake migrate claude codex "/path/to/claude-session.jsonl"
 ```
 
-PaleSnake prints the new session ID, the file path, and a resume command. From the original project directory, run the printed `claude --resume` or `codex resume` command.
+From the original project directory, run the resume command PaleSnake prints. Use `palesnake --help` to see the available commands.
 
-### Find a session file
+### Find your session file
 
-| Source | Usual location | Override |
+| Tool | Default location | Override |
 | --- | --- | --- |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | `CODEX_HOME` |
-| Claude Code | `~/.claude/projects/<encoded-working-directory>/<session-id>.jsonl` | `CLAUDE_CONFIG_DIR` |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/` | `CODEX_HOME` |
+| Claude Code | `~/.claude/projects/<project>/` | `CLAUDE_CONFIG_DIR` |
 
-You can list the session files from either provider with `find`.
+<details>
+<summary>List session files</summary>
 
 ```sh
 find "${CODEX_HOME:-$HOME/.codex}/sessions" -type f -name '*.jsonl'
 find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -type f -name '*.jsonl'
 ```
 
+</details>
+
 ## What carries over
 
-- **Conversation.** User and assistant messages keep their order.
-- **Native tool records.** Supported shell calls and their results stay paired. PaleSnake can translate ordinary Codex `exec_command` and Claude Code `Bash` calls. It can also translate a simple Codex Code Mode script that runs one shell command when the saved session records a verifiable exit status.
-- **Tool history.** Other calls can carry over as labeled history with their inputs, outputs, and recorded errors. This is how PaleSnake handles complex Code Mode scripts and shell options with no verified equivalent.
-- **Omissions.** PaleSnake reports skipped records and omitted tool data, such as unsupported media. The new session uses the destination tool's settings and permissions.
+- User and assistant messages stay in order.
+- Supported `exec_command` and `Bash` calls stay paired with their results. Other tool activity can carry over as labeled history.
+- PaleSnake reports skipped data and never reruns recorded commands.
 
-PaleSnake never replays historical commands during migration. Long tool outputs can still take up space in the resumed conversation.
+Use a complete session with its original history. PaleSnake rejects compacted sessions and broken tool call links. The original working directory must still exist when migrating to Claude Code.
 
-## Current limits
+## Updates and completion
 
-Use a session with finished turns and its original conversation history. PaleSnake stops if the provider has compacted the session or if a tool call and its result cannot be matched. The original working directory must still exist when migrating to Claude Code.
+Run `palesnake update` to install the latest release. If you have v0.1.0, rerun the installer once to get the update command.
 
-The `sync` command creates a sample session for testing. Continuous sync is planned.
+The installer sets up Tab completion for new zsh and Bash terminals. Type `palesnake`, add a space, and press Tab.
+
+<details>
+<summary>Enable completion in the same terminal</summary>
+
+Paste this into your default zsh or Bash shell to install and load completion in one step.
+
+```sh
+(
+  set -o pipefail
+  curl -fsSL https://raw.githubusercontent.com/Nick-Lemy/palesnake/main/install.sh | sh
+) && source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.${SHELL##*/}"
+```
+
+</details>
+
+For a custom install folder, set `PALESNAKE_INSTALL_DIR` on the `sh` side of the pipe. To skip shell setup during install or update, set `PALESNAKE_SKIP_COMPLETIONS=1`.
 
 ## Development
 
-Working from source requires Bun. See the [Bun installation guide](https://bun.com/docs/installation).
-
-```sh
-git clone https://github.com/Nick-Lemy/palesnake.git
-cd palesnake
-bun install
-```
-
-From the checkout, use `bun main.ts` in place of `palesnake` in the examples above.
-
-```sh
-bunx tsc --noEmit
-bun test
-```
-
-Live tests check whether both providers can resume a migrated session and recall information from it. Run them with both CLIs signed in.
-
-```sh
-PALESNAKE_LIVE=1 bun test migration.test.ts
-```
-
-### Publish a release
-
-Build the four standalone binaries and their checksums.
-
-```sh
-bun run build:release
-```
-
-Upload the four `dist/palesnake-*` binaries and `dist/SHA256SUMS` with their original names. The installer uses the latest public release from the [PaleSnake releases page](https://github.com/Nick-Lemy/palesnake/releases).
-
-You can also serve `install.sh` from a custom domain. For a different release host or a staging release, set `PALESNAKE_RELEASE_URL` to the HTTPS folder that contains the binaries and `SHA256SUMS`.
+See the [development guide](docs/DEVELOPMENT.md) for running from source, testing, and publishing releases.
