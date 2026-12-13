@@ -33,7 +33,16 @@ To skip shell completion setup during an update, run `PALESNAKE_SKIP_COMPLETIONS
 
 ### Tab completion
 
-If your default shell is zsh or Bash, the installer sets up Tab completion. Open a new terminal, type `palesnake `, and press Tab. Completion suggests commands, help flags, providers, and `.jsonl` session files.
+If your default shell is zsh or Bash, the installer sets up Tab completion for new terminals. Type `palesnake ` and press Tab to see commands, help flags, providers, and `.jsonl` session files.
+
+To install and enable completion in the same tab, paste this into your default zsh or Bash shell. The installer runs in a separate shell. The last line loads completion into your current shell after a successful install.
+
+```sh
+(
+  set -o pipefail
+  curl -fsSL https://palesnake.lemy.dev/install.sh | sh
+) && source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.${SHELL##*/}"
+```
 
 The installer adds a small block to your shell startup file. To keep your shell files untouched, use `PALESNAKE_SKIP_COMPLETIONS=1` on the `sh` side of the pipe.
 

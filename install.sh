@@ -230,7 +230,9 @@ main() {
     case "$login_shell" in
       zsh|bash)
         if install_completion "$login_shell"; then
-          step "Tab completion for $login_shell will be available in a new terminal."
+          step "Tab completion is ready for new $login_shell terminals."
+          step "To enable it in this terminal now, run the command below."
+          printf '    source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.%s"\n' "$login_shell" >&2
         else
           printf 'PaleSnake: could not set up %s completion. The binary is installed.\n' "$login_shell" >&2
         fi

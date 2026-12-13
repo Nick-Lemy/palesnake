@@ -6,6 +6,10 @@ import { join } from "node:path";
 
 const installer = join(import.meta.dir, "install.sh");
 const asset = "palesnake-linux-x64";
+const installAndActivate = `(
+  set -o pipefail
+  curl -fsSL https://example.invalid/install.sh | sh
+) && source "\${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.\${SHELL##*/}"`;
 
 async function withRelease(testInstall: (fixture: {
   install: (overrides?: Record<string, string>) => ReturnType<typeof Bun.spawnSync>;
@@ -33,6 +37,7 @@ esac
 `);
     await Bun.write(join(mocks, "curl"), `#!/bin/sh
 set -eu
+output=-
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) output=$2; shift ;;
@@ -40,8 +45,13 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-cp "$PALESNAKE_TEST_RELEASE/$asset" "$output"
+if [ "$output" = - ]; then
+  cat "$PALESNAKE_TEST_RELEASE/$asset"
+else
+  cp "$PALESNAKE_TEST_RELEASE/$asset" "$output"
+fi
 `);
+    await Bun.write(join(releaseDir, "install.sh"), Bun.file(installer));
     await Promise.all([chmod(join(mocks, "curl"), 0o755), chmod(join(mocks, "uname"), 0o755)]);
 
     const env = {
@@ -119,7 +129,11 @@ test.skipIf(!Bun.which("zsh"))("zsh loads completion on startup and updates keep
     expect(await Bun.file(rc).text()).toBe(original);
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      expect(install({ SHELL: "/bin/zsh", ZDOTDIR: dotDir }).exitCode).toBe(0);
+      const result = install({ SHELL: "/bin/zsh", ZDOTDIR: dotDir });
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr?.toString()).toContain(
+        'source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.zsh"',
+      );
     }
     const settings = await Bun.file(rc).text();
     expect(settings.startsWith(original)).toBe(true);
@@ -131,6 +145,13 @@ test.skipIf(!Bun.which("zsh"))("zsh loads completion on startup and updates keep
     });
     expect(zsh.exitCode).toBe(0);
     expect(zsh.stdout.toString().trim()).toBe("_palesnake");
+
+    const currentTab = Bun.spawnSync({
+      cmd: ["zsh", "-fic", `${installAndActivate}\nprint -r -- "Current tab: \$_comps[palesnake]"`],
+      env: shellEnv,
+    });
+    expect(currentTab.exitCode).toBe(0);
+    expect(currentTab.stdout.toString()).toContain("Current tab: _palesnake");
   });
 });
 
@@ -139,7 +160,11 @@ test.skipIf(!Bun.which("bash"))("Bash completion offers commands, flags, valid p
     await publish("#!/bin/sh\necho test release\n");
     await Bun.write(join(home, "a session.jsonl"), "");
     await Bun.write(join(home, "a note.txt"), "");
-    expect(install({ SHELL: "/bin/bash" }).exitCode).toBe(0);
+    const result = install({ SHELL: "/bin/bash" });
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr?.toString()).toContain(
+      'source "${XDG_DATA_HOME:-$HOME/.local/share}/palesnake/completion.bash"',
+    );
     expect(await Bun.file(join(home, ".profile")).text()).toContain("# PaleSnake bash completion");
 
     const bash = Bun.spawnSync({
@@ -170,6 +195,13 @@ test.skipIf(!Bun.which("bash"))("Bash completion offers commands, flags, valid p
     });
     expect(newOptions.exitCode).toBe(0);
     expect(newOptions.stdout.toString().trim()).toBe("update");
+
+    const currentTab = Bun.spawnSync({
+      cmd: ["bash", "--noprofile", "--norc", "-ic", `${installAndActivate}\ncomplete -p palesnake`],
+      env: { ...env, SHELL: "/bin/bash" },
+    });
+    expect(currentTab.exitCode).toBe(0);
+    expect(currentTab.stdout.toString()).toContain("-F _palesnake palesnake");
   });
 });
 
