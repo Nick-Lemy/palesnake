@@ -1,13 +1,10 @@
 import { argv } from "bun";
-
+import type { Session } from "./src/types";
 import { readCodexSession, generateCodexSession } from "./src/providers/codex";
-
 import {
   readClaudeSession,
   generateClaudeSession,
 } from "./src/providers/claude";
-
-import type { Session } from "./src/types";
 
 const providers = {
   codex: {
@@ -29,7 +26,6 @@ function isProvider(value: unknown): value is Provider {
 async function main() {
   const [, , command, source, destination, path] = argv;
 
-  // Keep our original session-generation experiment.
   if (command === "sync" && isProvider(source)) {
     const word = source === "codex" ? "Emerald" : "Sapphire";
 
