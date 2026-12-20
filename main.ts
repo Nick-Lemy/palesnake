@@ -2,6 +2,7 @@ import { argv } from "bun";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, dirname } from "node:path";
+import { createInterface } from "node:readline";
 
 import { readCodexSession, generateCodexSession } from "./src/providers/codex";
 
@@ -11,6 +12,8 @@ import {
 } from "./src/providers/claude";
 
 import type { Provider, Session, GeneratedSession } from "./src/types";
+import { listConversations, syncConversation } from "./src/workspace";
+import type { Conversation } from "./src/workspace";
 
 const providers = {
   codex: {
@@ -24,11 +27,13 @@ const providers = {
 };
 
 const usage = `Usage:
+  palesnake switch
+  palesnake list
   palesnake migrate <source> <destination> <session-path>
   palesnake update
-  palesnake sync <codex|claude>
+  palesnake sample <codex|claude>
 
-From a source checkout, use bun main.ts for migrate and sync.`;
+From a source checkout, use bun main.ts in place of palesnake.`;
 
 function isProvider(value: string | undefined): value is Provider {
   return value === "codex" || value === "claude";
@@ -58,8 +63,8 @@ async function update(): Promise<number> {
   return result.exited;
 }
 
-function printResult(provider: Provider, result: GeneratedSession) {
-  console.log("\nSession generated successfully!");
+function printResult(provider: Provider, result: GeneratedSession, message = "Session generated successfully!") {
+  console.log(`\n${message}`);
   console.log(`Session ID: ${result.id}`);
   console.log(`Path: ${result.path}`);
   const { native, historical, skipped, skippedRecords, notices } = result.report;
@@ -82,6 +87,13 @@ function printResult(provider: Provider, result: GeneratedSession) {
   console.log(`\nResume: ${resume}`);
 }
 
+function printConversations(conversations: Conversation[]) {
+  for (const [index, conversation] of conversations.entries()) {
+    const provider = conversation.provider === "codex" ? "Codex" : "Claude";
+    console.log(`${index + 1}. [${provider}] ${conversation.title}`);
+  }
+}
+
 async function main() {
   const args = argv.slice(2);
   const [command, source, destination, path] = args;
@@ -96,9 +108,55 @@ async function main() {
     return;
   }
 
+  if ((command === "list" || command === "switch") && args.length === 1) {
+    const cwd = await realpath(process.cwd());
+    const conversations = await listConversations(cwd);
+    if (!conversations.length) {
+      console.log("No Codex or Claude Code conversations found in this directory.");
+      return;
+    }
+    printConversations(conversations);
+    if (command === "list") return;
+
+    const input = createInterface({ input: process.stdin, output: process.stdout });
+    let matches = conversations;
+    try {
+      input.setPrompt("Enter a number or search by title (/ to clear, Enter to cancel): ");
+      input.prompt();
+      for await (const answer of input) {
+        const selection = answer.trim();
+        if (!selection) return;
+        if (!/^\d+$/.test(selection)) {
+          const query = selection.replace(/^\//, "").trim().toLowerCase();
+          matches = conversations.filter((conversation) => conversation.title.toLowerCase().includes(query));
+          if (matches.length) printConversations(matches);
+          else console.log("No matching titles. Try another search or enter / to show all conversations.");
+          input.prompt();
+          continue;
+        }
+        const chosen = matches[Number(selection) - 1];
+        if (!chosen) {
+          console.log("Enter a number from the list, or press Enter to cancel.");
+          input.prompt();
+          continue;
+        }
+        input.close();
+        const result = await syncConversation(chosen, conversations, cwd);
+        const message = result.action === "created" ? "Created the counterpart conversation."
+          : result.action === "updated" ? "Updated the counterpart conversation."
+          : "The counterpart conversation is up to date.";
+        printResult(result.provider, result.session, message);
+        return;
+      }
+    } finally {
+      input.close();
+    }
+    return;
+  }
+
   // Synthetic session generation
 
-  if (command === "sync" && args.length === 2 && isProvider(source)) {
+  if ((command === "sample" || command === "sync") && args.length === 2 && isProvider(source)) {
     const word = source === "codex" ? "Emerald" : "Sapphire";
 
     const timestamp = new Date().toISOString();

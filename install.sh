@@ -44,16 +44,29 @@ if (( ! $+functions[compdef] )); then
 fi
 
 _palesnake() {
+  local help
   local -a choices
   case "$CURRENT/$words[2]" in
     2/*)
-      choices=('migrate:Migrate a saved session' 'sync:Create a test session' '-h:Show help' '--help:Show help')
-      if command palesnake --help 2>/dev/null | grep -Fqx '  palesnake update'; then
+      help=$(command palesnake --help 2>/dev/null)
+      choices=('migrate:Migrate a saved session' '-h:Show help' '--help:Show help')
+      if grep -Fqx '  palesnake switch' <<< "$help"; then
+        choices+=('switch:Choose a conversation to continue in the other CLI')
+      fi
+      if grep -Fqx '  palesnake list' <<< "$help"; then
+        choices+=('list:List conversations in this directory')
+      fi
+      if grep -Fqx '  palesnake update' <<< "$help"; then
         choices+=('update:Install the latest release')
+      fi
+      if grep -Fqx '  palesnake sample <codex|claude>' <<< "$help"; then
+        choices+=('sample:Create a test conversation')
+      elif grep -Fqx '  palesnake sync <codex|claude>' <<< "$help"; then
+        choices+=('sync:Create a test conversation')
       fi
       _describe 'PaleSnake command or option' choices
       ;;
-    3/migrate|3/sync) _values 'provider' codex claude ;;
+    3/migrate|3/sample|3/sync) _values 'provider' codex claude ;;
     4/migrate)
       case "$words[3]" in
         codex) _values 'destination provider' claude ;;
@@ -71,17 +84,29 @@ ZSH
 write_bash_completion() {
   cat <<'BASH'
 _palesnake() {
-  local current choices candidate
+  local current choices candidate help
   current=${COMP_WORDS[COMP_CWORD]-}
   COMPREPLY=()
   case "$COMP_CWORD/${COMP_WORDS[1]-}" in
     1/*)
-      choices='migrate sync -h --help'
-      if command palesnake --help 2>/dev/null | grep -Fqx '  palesnake update'; then
+      help=$(command palesnake --help 2>/dev/null)
+      choices='migrate -h --help'
+      if grep -Fqx '  palesnake switch' <<< "$help"; then
+        choices="$choices switch"
+      fi
+      if grep -Fqx '  palesnake list' <<< "$help"; then
+        choices="$choices list"
+      fi
+      if grep -Fqx '  palesnake update' <<< "$help"; then
         choices="$choices update"
       fi
+      if grep -Fqx '  palesnake sample <codex|claude>' <<< "$help"; then
+        choices="$choices sample"
+      elif grep -Fqx '  palesnake sync <codex|claude>' <<< "$help"; then
+        choices="$choices sync"
+      fi
       ;;
-    2/migrate|2/sync) choices='codex claude' ;;
+    2/migrate|2/sample|2/sync) choices='codex claude' ;;
     3/migrate)
       case "${COMP_WORDS[2]}" in
         codex) choices=claude ;;

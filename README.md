@@ -1,6 +1,6 @@
 # PaleSnake
 
-Move a saved coding session between Codex and Claude Code and pick up in the other CLI. PaleSnake runs locally and creates a new session ID. Your original transcript stays intact.
+Pick up a saved coding conversation in Codex or Claude Code. PaleSnake runs locally and keeps the conversation history as you switch between the two CLIs.
 
 ## Install
 
@@ -12,7 +12,19 @@ Supports macOS and Linux with glibc on ARM64 and x64. The binary includes Bun an
 
 ## Usage
 
-Make sure `codex` and `claude` are available in your terminal. Wait for the current turn to finish, then pass the saved `.jsonl` file to PaleSnake.
+From your project directory, run:
+
+```sh
+palesnake switch
+```
+
+Choose a conversation by number. The list shows the provider and saved title, or the first prompt if the conversation has no title. Type part of a title and press Enter to filter the list. Then choose a number from the results. Use `/` to show all conversations again, or press Enter on a blank line to cancel. Use `palesnake list` to view the list without copying anything.
+
+The first switch creates a counterpart in the other CLI. When you come back, pick the copy you last worked in and PaleSnake adds its new turns to the linked copy. Run the resume command PaleSnake prints. Wait for the source turn to finish and exit the destination session before switching. If both copies have new turns, PaleSnake keeps both histories and stops.
+
+### Migrate a session file
+
+If you already have a `.jsonl` file, you can also make a separate copy by passing its path.
 
 ```sh
 # Codex to Claude Code
@@ -22,7 +34,7 @@ palesnake migrate codex claude "/path/to/codex-session.jsonl"
 palesnake migrate claude codex "/path/to/claude-session.jsonl"
 ```
 
-From the original project directory, run the resume command PaleSnake prints. Use `palesnake --help` to see the available commands.
+Run the printed resume command from the original project directory. Copies made with `migrate` are independent. The picker tracks links for copies it creates with `switch`.
 
 ### Find your session file
 

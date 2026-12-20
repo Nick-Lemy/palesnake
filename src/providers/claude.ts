@@ -19,16 +19,36 @@ import type {
   Session,
   SessionEvent,
   GeneratedSession,
+  PreparedSession,
   JsonObject,
 } from "../types";
 
-const claudeHome = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+export const claudeHome = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+
+export function claudeProjectDirectory(cwd: string): string {
+  return join(claudeHome, "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"));
+}
+
+export function isClaudeMessage(record: JsonObject): boolean {
+  return !record.isSidechain && typeof record.uuid === "string" &&
+    (record.type === "user" || record.type === "assistant");
+}
+
+export function isClaudePrompt(record: JsonObject): boolean {
+  const content = asObject(record.message)?.content;
+  const sdkPrompt = record.promptSource === "sdk" && record.turnOrigin === "sdk";
+  return isClaudeMessage(record) && record.type === "user" && !record.isMeta &&
+    record.rowSource !== "harness" && (record.rowSource !== "local" || sdkPrompt) &&
+    !(Array.isArray(content) && content.some((block) => asObject(block)?.type === "tool_result"));
+}
 
 // Parser
 
 export async function readClaudeSession(path: string): Promise<Session> {
-  const records = await readJsonl(path);
+  return parseClaudeSession(await readJsonl(path));
+}
 
+export function parseClaudeSession(records: JsonObject[]): Session {
   const nodes = new Map<string, JsonObject>();
 
   for (const record of records) {
@@ -42,12 +62,7 @@ export async function readClaudeSession(path: string): Promise<Session> {
 
   const leaf = [...records]
     .reverse()
-    .find(
-      (record) =>
-        !record.isSidechain &&
-        typeof record.uuid === "string" &&
-        (record.type === "user" || record.type === "assistant"),
-    );
+    .find(isClaudeMessage);
 
   if (!leaf) {
     throw new Error("No Claude conversation found.");
@@ -242,20 +257,25 @@ export async function readClaudeSession(path: string): Promise<Session> {
 export async function generateClaudeSession(
   session: Session,
 ): Promise<GeneratedSession> {
+  const { jsonl, ...result } = await prepareClaudeSession(session);
+  await writeSessionFile(result.path, jsonl);
+  return result;
+}
+
+export async function prepareClaudeSession(
+  session: Session,
+  existing?: { id: string; path: string; leaf: string; promptIndex: number; version?: string },
+): Promise<PreparedSession> {
   const { turns, skipped } = conversationTurns(session.events);
   const report = migrationReport(skipped);
 
-  const id = randomUUID();
-  const version = getProviderVersion("claude");
+  const id = existing?.id ?? randomUUID();
+  const version = existing?.version ?? getProviderVersion("claude");
   const timestamp = new Date().toISOString();
 
   const cwd = await realpath(session.workingDirectory);
 
-  const projectDirectory = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
-
-  const directory = join(claudeHome, "projects", projectDirectory);
-
-  const path = join(directory, `${id}.jsonl`);
+  const path = existing?.path ?? join(claudeProjectDirectory(cwd), `${id}.jsonl`);
 
   const common = {
     isSidechain: false,
@@ -267,7 +287,7 @@ export async function generateClaudeSession(
     timestamp,
   };
 
-  const records: JsonObject[] = [
+  const records: JsonObject[] = existing ? [] : [
     {
       type: "mode",
       mode: "normal",
@@ -275,8 +295,8 @@ export async function generateClaudeSession(
     },
   ];
 
-  let parentUuid: string | null = null;
-  let promptIndex = 0;
+  let parentUuid: string | null = existing?.leaf ?? null;
+  let promptIndex = existing?.promptIndex ?? 0;
   let lastPrompt = "";
 
   function appendAssistant(
@@ -384,10 +404,11 @@ export async function generateClaudeSession(
     leafUuid: parentUuid,
     sessionId: id,
   });
+  if (!existing && session.title) {
+    records.push({ type: "custom-title", customTitle: session.title, sessionId: id });
+  }
 
   const jsonl = records.map((record) => JSON.stringify(record)).join("\n");
 
-  await writeSessionFile(path, jsonl);
-
-  return { id, path, report };
+  return { id, path, report, jsonl };
 }

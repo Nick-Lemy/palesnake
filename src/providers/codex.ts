@@ -21,12 +21,13 @@ import type {
   SessionEvent,
   MessageEvent,
   GeneratedSession,
+  PreparedSession,
   JsonObject,
   ToolCallEvent,
   ToolResultEvent,
 } from "../types";
 
-const codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
+export const codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
 
 function simpleCellCommand(script: string): string | undefined {
   // Match a single call with one JSON string literal. Never evaluate the cell.
@@ -85,8 +86,10 @@ function readShellOutcome(
 // Parser
 
 export async function readCodexSession(path: string): Promise<Session> {
-  const records = await readJsonl(path);
+  return parseCodexSession(await readJsonl(path));
+}
 
+export function parseCodexSession(records: JsonObject[]): Session {
   const metadataRecord = records.find(
     (record) => record.type === "session_meta",
   );
@@ -98,6 +101,9 @@ export async function readCodexSession(path: string): Promise<Session> {
 
   if (!metadata || !id || !cwd) {
     throw new Error("Invalid Codex session metadata.");
+  }
+  if (metadata.history_base != null) {
+    throw new Error("Codex sessions with inherited history are not supported yet.");
   }
 
   const events: SessionEvent[] = [];
@@ -261,11 +267,19 @@ export async function readCodexSession(path: string): Promise<Session> {
 export async function generateCodexSession(
   session: Session,
 ): Promise<GeneratedSession> {
+  const { jsonl, ...result } = prepareCodexSession(session);
+  await writeSessionFile(result.path, jsonl);
+  return result;
+}
+
+export function prepareCodexSession(
+  session: Session,
+  existing?: { id: string; path: string; nextOrdinal: number },
+): PreparedSession {
   const { turns, skipped } = conversationTurns(session.events);
   const report = migrationReport(skipped);
 
-  const id = randomUUID();
-  const version = getProviderVersion("codex");
+  const id = existing?.id ?? randomUUID();
 
   const now = new Date();
   const timestamp = now.toISOString();
@@ -279,9 +293,9 @@ export async function generateCodexSession(
 
   const filename = `rollout-${timestamp.slice(0, 19).replaceAll(":", "-")}-${id}.jsonl`;
 
-  const path = join(directory, filename);
+  const path = existing?.path ?? join(directory, filename);
 
-  const records: JsonObject[] = [
+  const records: JsonObject[] = existing ? [] : [
     {
       type: "session_meta",
       payload: {
@@ -290,7 +304,7 @@ export async function generateCodexSession(
         timestamp,
         cwd: session.workingDirectory,
         originator: "codex-tui",
-        cli_version: version,
+        cli_version: getProviderVersion("codex"),
         source: "cli",
         thread_source: "user",
         model_provider: "openai",
@@ -398,13 +412,11 @@ export async function generateCodexSession(
     .map((record, ordinal) =>
       JSON.stringify({
         timestamp,
-        ordinal,
+        ordinal: (existing?.nextOrdinal ?? 0) + ordinal,
         ...record,
       }),
     )
     .join("\n");
 
-  await writeSessionFile(path, jsonl);
-
-  return { id, path, report };
+  return { id, path, report, jsonl };
 }

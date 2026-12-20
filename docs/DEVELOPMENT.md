@@ -9,7 +9,9 @@ bun install
 bun main.ts --help
 ```
 
-Use `bun main.ts` in place of `palesnake` for migration commands. The `sync` command creates a sample session for testing. Continuous sync is planned.
+Use `bun main.ts` in place of `palesnake` for `switch`, `list`, and `migrate`. Use `bun main.ts sample codex` or `bun main.ts sample claude` to create a sample session for testing.
+
+The picker stores session links and sync checkpoints under `~/.local/state/palesnake` by default. `$XDG_STATE_HOME/palesnake` applies if `XDG_STATE_HOME` is set. To isolate test runs, set `PALESNAKE_STATE_DIR` to a separate directory.
 
 ## Tests
 

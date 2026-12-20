@@ -222,6 +222,10 @@ export interface GeneratedSession {
   report: MigrationReport;
 }
 
+export interface PreparedSession extends GeneratedSession {
+  jsonl: string;
+}
+
 export interface MigrationReport {
   native: number;
   historical: number;
@@ -265,7 +269,10 @@ export function asString(value: JsonValue | undefined): string | undefined {
 }
 
 export async function readJsonl(path: string): Promise<JsonObject[]> {
-  const content = await Bun.file(path).text();
+  return parseJsonl(await Bun.file(path).text());
+}
+
+export function parseJsonl(content: string): JsonObject[] {
   const records: JsonObject[] = [];
 
   for (const [index, line] of content.split("\n").entries()) {

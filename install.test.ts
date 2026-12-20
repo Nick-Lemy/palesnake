@@ -211,7 +211,7 @@ test.skipIf(!Bun.which("zsh"))("zsh loads completion on startup and updates keep
 
 test.skipIf(!Bun.which("bash"))("Bash completion offers commands, flags, valid providers and session paths", async () => {
   await withRelease(async ({ install, publish, home, env }) => {
-    await publish("#!/bin/sh\necho test release\n");
+    await publish("#!/bin/sh\nprintf '  palesnake sync <codex|claude>\\n'\n");
     await Bun.write(join(home, "a session.jsonl"), "");
     await Bun.write(join(home, "a note.txt"), "");
     const result = install({ SHELL: "/bin/bash" });
@@ -238,18 +238,24 @@ test.skipIf(!Bun.which("bash"))("Bash completion offers commands, flags, valid p
     });
     expect(bash.exitCode).toBe(0);
     expect(bash.stdout.toString().trim().split("\n")).toEqual([
-      "migrate sync -h --help", "codex claude", "claude", "a session.jsonl",
+      "migrate -h --help sync", "codex claude", "claude", "a session.jsonl",
     ]);
 
-    await publish("#!/bin/sh\nprintf '  palesnake update\\n'\n");
+    await publish("#!/bin/sh\nprintf '  palesnake switch\\n  palesnake list\\n  palesnake update\\n  palesnake sample <codex|claude>\\n'\n");
     expect(install({ SHELL: "/bin/bash" }).exitCode).toBe(0);
     const newOptions = Bun.spawnSync({
-      cmd: ["bash", "-ic", 'COMP_WORDS=(palesnake up); COMP_CWORD=1; _palesnake; printf "%s\n" "${COMPREPLY[*]}"'],
+      cmd: ["bash", "-ic", `
+        COMP_WORDS=(palesnake ''); COMP_CWORD=1; _palesnake
+        printf '%s\\n' "\${COMPREPLY[*]}"
+        COMP_WORDS=(palesnake sample ''); COMP_CWORD=2; _palesnake
+        printf '%s\\n' "\${COMPREPLY[*]}"
+      `],
       env: { ...env, SHELL: "/bin/bash" },
     });
     expect(newOptions.exitCode).toBe(0);
-    expect(newOptions.stdout.toString().trim()).toBe("update");
-
+    expect(newOptions.stdout.toString().trim().split("\n")).toEqual([
+      "migrate -h --help switch list update sample", "codex claude",
+    ]);
     const currentTab = Bun.spawnSync({
       cmd: ["bash", "--noprofile", "--norc", "-ic", `${installAndActivate}\ncomplete -p palesnake`],
       env: { ...env, SHELL: "/bin/bash" },

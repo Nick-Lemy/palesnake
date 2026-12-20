@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { readCodexSession } from "./src/providers/codex";
@@ -25,6 +25,7 @@ async function withWorkspace(
   try {
     await mkdir(cwd);
     const env = { ...process.env };
+    env.PALESNAKE_STATE_DIR = join(root, "sync-state");
     if (!useRealHomes) {
       env.CODEX_HOME = join(root, "codex");
       env.CLAUDE_CONFIG_DIR = join(root, "claude");
@@ -316,7 +317,7 @@ for (const provider of ["codex", "claude"] as const) {
   test(`${provider}: generate and parse a new session`, async () => {
     await withWorkspace(async (ctx) => {
       const result = generated(
-        requireSuccess(runPaleSnake(ctx, "sync", provider)),
+        requireSuccess(runPaleSnake(ctx, "sample", provider)),
       );
       const session = await readers[provider](result.path);
       expect(session.id).toBe(result.id);
@@ -340,6 +341,121 @@ const directions = [
   ["claude", "codex"],
 ] as const;
 
+test("workspace picker lists titles and syncs only new turns in either direction", async () => {
+  await withWorkspace(async (ctx) => {
+    const original = await fixture(ctx, "codex", [
+      { role: "user", text: "Original prompt" },
+      { role: "assistant", text: "Original reply" },
+    ]);
+    const rolloutDir = join(ctx.root, "codex", "sessions");
+    await mkdir(rolloutDir);
+    const rollout = join(rolloutDir, `rollout-${original.id}.jsonl`);
+    await Bun.write(rollout, original.original);
+    await Bun.write(join(ctx.root, "codex", "session_index.jsonl"),
+      JSON.stringify({ id: original.id, thread_name: "My Codex title" }) + "\n");
+    await Bun.write(join(rolloutDir, "rollout-other.jsonl"), original.original.replace(ctx.cwd, ctx.root));
+
+    function choose(provider: "Codex" | "Claude") {
+      const listing = requireSuccess(runPaleSnake(ctx, "list"));
+      const choice = listing.match(new RegExp(`^(\\d+)\\. \\[${provider}\\]`, "m"))?.[1];
+      if (!choice) throw new Error("Conversation not listed.");
+      return pick(choice + "\n");
+    }
+
+    function pick(input: string) {
+      const processResult = Bun.spawnSync({
+        cmd: [process.execPath, entrypoint, "switch"], cwd: ctx.cwd, env: ctx.env,
+        stdin: new Blob([input]), stdout: "pipe", stderr: "pipe",
+      });
+      return { ok: processResult.exitCode === 0, stdout: processResult.stdout.toString(), stderr: processResult.stderr.toString() };
+    }
+
+    async function appendCodexTurn(prompt: string) {
+      const next = await fixture(ctx, "codex", [
+        { role: "user", text: prompt }, { role: "assistant", text: "Codex replied" },
+      ]);
+      await appendFile(rollout, next.original.split("\n").slice(1).join("\n"));
+    }
+
+    async function appendClaudeTurn(path: string, id: string, prompt: string) {
+      const rows = await readJsonl(path);
+      const leaf = rows.findLast((row) => row.type === "assistant")?.uuid;
+      const uuid = randomUUID();
+      const common = { cwd: ctx.cwd, sessionId: id, version: "2.1.346" };
+      await appendFile(path, [
+        { ...common, type: "user", uuid, parentUuid: leaf, message: { role: "user", content: prompt } },
+        { ...common, type: "assistant", uuid: randomUUID(), parentUuid: uuid, message: { role: "assistant", content: "Claude replied" } },
+      ].map((row) => JSON.stringify(row) + "\n").join(""));
+    }
+
+    expect(requireSuccess(runPaleSnake(ctx, "list")).trim()).toBe("1. [Codex] My Codex title");
+    expect(requireSuccess(pick("99\n\n"))).toContain("Enter a number from the list");
+    expect(await readdir(join(ctx.root, "claude"))).toEqual([]);
+    const first = generated(requireSuccess(choose("Codex")));
+    const firstBytes = await Bun.file(first.path).text();
+    expect(await Bun.file(rollout).text()).toBe(original.original);
+    expect(requireSuccess(choose("Codex"))).toContain("up to date");
+    expect(await Bun.file(first.path).text()).toBe(firstBytes);
+    expect(requireSuccess(runPaleSnake(ctx, "list"))).toContain("[Claude] My Codex title");
+
+    await appendFile(first.path, JSON.stringify({ type: "custom-title", customTitle: "My Claude title", sessionId: first.id }) + "\n");
+    expect(requireSuccess(runPaleSnake(ctx, "list"))).toContain("[Claude] My Claude title");
+    await appendCodexTurn("Second Codex prompt");
+    const filtered = requireSuccess(pick("no such title\n1\n/\nCODEX TIT\n1\n"));
+    expect(filtered).toContain("No matching titles.");
+    expect(filtered).toContain("Enter a number from the list");
+    expect(filtered).toMatch(/search by title.*: 1\. \[Codex\] My Codex title\nEnter a number/);
+    const updated = generated(filtered);
+    expect(updated.id).toBe(first.id);
+    expect(updated.path).toBe(first.path);
+    expect((await Bun.file(first.path).text()).startsWith(firstBytes)).toBe(true);
+    expect(messagesOf(await readClaudeSession(first.path)).map((message) => message.text)).toEqual([
+      "Original prompt", "Original reply", "Second Codex prompt", "Codex replied",
+    ]);
+
+    const stateDir = join(ctx.root, "sync-state");
+    const [stateFile] = await readdir(stateDir);
+    if (!stateFile) throw new Error("Sync state file was not created.");
+    const statePath = join(stateDir, stateFile);
+    function firstPair(raw: string) {
+      const value: unknown = JSON.parse(raw);
+      const pairs = isJsonValue(value) ? asObject(value)?.pairs : undefined;
+      const pair = Array.isArray(pairs) ? asObject(pairs[0]) : undefined;
+      if (!pair) throw new Error("Missing sync pair in test state.");
+      return pair;
+    }
+    const beforeSync = firstPair(await Bun.file(statePath).text());
+    await appendClaudeTurn(first.path, first.id, "Third from Claude");
+    const previousCodex = await Bun.file(rollout).text();
+    const back = generated(requireSuccess(choose("Claude")));
+    expect(back.id).toBe(original.id);
+    expect((await Bun.file(rollout).text()).startsWith(previousCodex)).toBe(true);
+    expect(messagesOf(await readCodexSession(rollout)).at(-2)?.text).toBe("Third from Claude");
+    expect(requireSuccess(choose("Claude"))).toContain("up to date");
+
+    const saved = await Bun.file(statePath).text();
+    // Simulate a stop after writing the transcript and before committing the checkpoint.
+    await Bun.write(statePath, JSON.stringify({
+      pairs: [beforeSync],
+      pending: { pair: firstPair(saved), destination: "codex", before: beforeSync.codex },
+    }));
+    const committedTranscript = await Bun.file(rollout).text();
+    expect(requireSuccess(choose("Claude"))).toContain("up to date");
+    const recovered: unknown = JSON.parse(await Bun.file(statePath).text());
+    const committed: unknown = JSON.parse(saved);
+    expect(recovered).toEqual(committed);
+    expect(await Bun.file(rollout).text()).toBe(committedTranscript);
+
+    await appendCodexTurn("Codex branch");
+    await appendClaudeTurn(first.path, first.id, "Claude branch");
+    const codexBranch = await Bun.file(rollout).text();
+    const claudeBranch = await Bun.file(first.path).text();
+    expect(choose("Codex").stderr).toContain("Both copies have new turns");
+    expect(await Bun.file(rollout).text()).toBe(codexBranch);
+    expect(await Bun.file(first.path).text()).toBe(claudeBranch);
+  });
+});
+
 test("session writes are private and never replace an existing destination", async () => {
   await withWorkspace(async ({ cwd }) => {
     const path = join(cwd, "session.jsonl");
@@ -355,7 +471,8 @@ test("invalid CLI arguments do not create destination files", async () => {
   await withWorkspace(async (ctx) => {
     const input = await fixture(ctx, "codex", toolConversation);
     expect(runPaleSnake(ctx, "migrate", "codex", "claude", input.path, "--dry-run").ok).toBe(false);
-    expect(runPaleSnake(ctx, "sync", "codex", "--unexpected").ok).toBe(false);
+    expect(runPaleSnake(ctx, "sample", "codex", "--unexpected").ok).toBe(false);
+    expect(runPaleSnake(ctx, "switch", "codex").ok).toBe(false);
     expect(await Bun.file(input.path).text()).toBe(input.original);
     expect(await readdir(join(ctx.root, "codex"))).toEqual([]);
     expect(await readdir(join(ctx.root, "claude"))).toEqual([]);
