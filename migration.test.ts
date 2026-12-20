@@ -341,6 +341,64 @@ const directions = [
   ["claude", "codex"],
 ] as const;
 
+test("Codex switch migrates a compressed ancestor prefix and reports image omissions", async () => {
+  await withWorkspace(async (ctx) => {
+    const parent = await fixture(ctx, "codex", [
+      { role: "user", text: "Inherited café" },
+      { role: "assistant", text: "Inherited reply" },
+      { role: "user", text: "Parent-only prompt" },
+      { role: "assistant", text: "Parent-only reply" },
+    ]);
+    const child = await fixture(ctx, "codex", [
+      { role: "user", text: "Child prompt" },
+      { role: "assistant", text: "Child reply" },
+    ]);
+    const archive = join(ctx.root, "codex", "archived_sessions");
+    const sessions = join(ctx.root, "codex", "sessions");
+    await mkdir(archive);
+    await mkdir(sessions);
+    const parentRows = await readJsonl(parent.path);
+    const cutoff = parentRows.findLastIndex((row) => asObject(row.payload)?.type === "task_started");
+    const encode = (rows: JsonObject[], start = 0) =>
+      rows.map((row, index) => JSON.stringify({ ...row, ordinal: start + index }) + "\n").join("");
+    await Bun.write(join(archive, `rollout-archive-${parent.id}.jsonl.zst`),
+      await Bun.zstdCompress(Buffer.from(encode(parentRows))));
+    const childRows = await readJsonl(child.path);
+    const metadata = asObject(childRows[0]?.payload);
+    if (!metadata || !childRows[0]) throw new Error("Missing child fixture metadata.");
+    metadata.history_base = {
+      thread_id: parent.id, end_ordinal_exclusive: cutoff,
+      end_byte_offset: Buffer.byteLength(encode(parentRows.slice(0, cutoff))),
+    };
+    const prompt = childRows.find((row) =>
+      Array.isArray(asObject(row.payload)?.content) &&
+      asObject((asObject(row.payload)?.content as JsonObject[])[0])?.text === "Child prompt");
+    const payload = asObject(prompt?.payload);
+    if (!Array.isArray(payload?.content)) throw new Error("Missing child fixture prompt.");
+    payload.content.push({ type: "input_image", image_url: "omitted-image-payload" });
+    childRows.push({ type: "compacted", payload: { replacement_history: [] } });
+    const rollout = join(sessions, `rollout-child-${child.id}.jsonl`);
+    const original = encode(childRows, cutoff);
+    await Bun.write(rollout, original);
+
+    const processResult = Bun.spawnSync({
+      cmd: [process.execPath, entrypoint, "switch"], cwd: ctx.cwd, env: ctx.env,
+      stdin: new Blob(["1\n"]), stdout: "pipe", stderr: "pipe",
+    });
+    const output = requireSuccess({
+      ok: processResult.exitCode === 0, stdout: processResult.stdout.toString(), stderr: processResult.stderr.toString(),
+    });
+    expect(output).toContain("Skipped input_image");
+    expect(output).toContain("Skipped compaction snapshot");
+    const result = generated(output);
+    expect(messagesOf(await readClaudeSession(result.path)).map((message) => message.text)).toEqual([
+      "Inherited café", "Inherited reply", "Child prompt\n[Codex message attachment omitted]", "Child reply",
+    ]);
+    expect(await Bun.file(result.path).text()).not.toContain("omitted-image-payload");
+    expect(await Bun.file(rollout).text()).toBe(original);
+  });
+});
+
 test("workspace picker lists titles and syncs only new turns in either direction", async () => {
   await withWorkspace(async (ctx) => {
     const original = await fixture(ctx, "codex", [

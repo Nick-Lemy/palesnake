@@ -59,7 +59,7 @@ find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -type f -name '*.jsonl'
 - Supported `exec_command` and `Bash` calls stay paired with their results. Other tool activity can carry over as labeled history.
 - PaleSnake reports skipped data and never reruns recorded commands.
 
-Use a complete session with its original history. PaleSnake rejects compacted sessions and broken tool call links. The original working directory must still exist when migrating to Claude Code.
+Use a complete session with its original history. For Codex forks, keep the parent rollout files available. PaleSnake can use the original Codex messages across compaction and reports omitted attachments. It rejects compacted Claude sessions and broken tool call links. The original working directory must still exist when migrating to Claude Code.
 
 ## Updates and completion
 

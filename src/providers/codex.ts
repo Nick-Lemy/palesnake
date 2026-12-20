@@ -1,10 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
-  readJsonl,
+  parseJsonl,
   writeSessionFile,
   asObject,
   asString,
@@ -86,10 +88,63 @@ function readShellOutcome(
 // Parser
 
 export async function readCodexSession(path: string): Promise<Session> {
-  return parseCodexSession(await readJsonl(path));
+  return (await readCodexHistory(path)).session;
 }
 
-export function parseCodexSession(records: JsonObject[]): Session {
+export async function readCodexHistory(path: string, bytes?: Buffer) {
+  const records = parseJsonl((bytes ?? await readFile(path)).toString("utf8"));
+  const lineage = createHash("sha256");
+  const visited = new Set([await realpath(path)]);
+
+  async function inherited(local: JsonObject[]): Promise<JsonObject[]> {
+    const meta = local.find((record) => record.type === "session_meta");
+    const reference = asObject(meta?.payload)?.history_base;
+    if (reference == null) return [];
+    const base = asObject(reference);
+    const id = asString(base?.thread_id);
+    const ordinal = base?.end_ordinal_exclusive;
+    const offset = base?.end_byte_offset;
+    if (!id || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+        typeof ordinal !== "number" || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal !== meta?.ordinal ||
+        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error("Invalid Codex inherited history boundary.");
+    }
+    if (offset === 0 && ordinal === 0) return [];
+
+    const matches = new Map<string, Buffer>();
+    for (const folder of ["sessions", "archived_sessions"]) {
+      const cwd = join(codexHome, folder);
+      if (!existsSync(cwd)) continue;
+      const files = new Bun.Glob(`**/rollout-*-${id}.jsonl{,.zst}`);
+      for await (const candidate of files.scan({ cwd, absolute: true })) {
+        const canonical = await realpath(candidate);
+        if (visited.has(canonical)) continue;
+        const raw = await readFile(candidate);
+        const data = candidate.endsWith(".zst") ? Buffer.from(await Bun.zstdDecompress(raw)) : raw;
+        if (offset > data.length || data[offset - 1] !== 10) continue;
+        const prefix = data.subarray(0, offset);
+        const hash = createHash("sha256").update(prefix).digest("hex");
+        matches.set(hash, prefix);
+      }
+    }
+    const match = matches.entries().next().value;
+    if (!match || matches.size !== 1) throw new Error("Could not find a unique Codex rollout for inherited history.");
+    const [hash, prefix] = match;
+    const prior = parseJsonl(prefix.toString("utf8"));
+    if (prior.at(-1)?.ordinal !== ordinal - 1) throw new Error("Invalid Codex inherited history cutoff.");
+    if (visited.has(hash)) throw new Error("Codex inherited history contains a cycle.");
+    visited.add(hash);
+    lineage.update(hash);
+    return [...await inherited(prior), ...prior.filter((record) => record.type !== "session_meta")];
+  }
+
+  const prior = await inherited(records);
+  const meta = records.find((record) => record.type === "session_meta");
+  const session = parseCodexSession(meta ? [meta, ...prior, ...records.filter((record) => record !== meta)] : records);
+  return { session, records, lineage: visited.size > 1 ? lineage.digest("hex") : undefined };
+}
+
+function parseCodexSession(records: JsonObject[]): Session {
   const metadataRecord = records.find(
     (record) => record.type === "session_meta",
   );
@@ -102,20 +157,33 @@ export function parseCodexSession(records: JsonObject[]): Session {
   if (!metadata || !id || !cwd) {
     throw new Error("Invalid Codex session metadata.");
   }
-  if (metadata.history_base != null) {
-    throw new Error("Codex sessions with inherited history are not supported yet.");
-  }
-
   const events: SessionEvent[] = [];
 
   let turnId: string | undefined;
   const pending = new Map<string, { call: ToolCallEvent; commands?: JsonObject[] }>();
+  let prompt: MessageEvent | undefined;
+  let lastReply: SessionEvent | undefined;
+
+  function closeUnansweredTurn(text: string, timestamp: string | undefined) {
+    if (!prompt || (lastReply?.type === "message" && lastReply.phase !== "commentary")) return;
+    const marker: MessageEvent = {
+      id: randomUUID(), sequence: events.length, timestamp, turnId: prompt.turnId,
+      type: "message", role: "assistant", phase: "final_answer", text,
+    };
+    events.push(marker);
+    lastReply = marker;
+  }
 
   for (const record of records) {
     const payload = asObject(record.payload);
 
     if (record.type === "compacted") {
-      throw new Error("Compacted sessions are not supported yet.");
+      if (!Array.isArray(payload?.replacement_history)) throw new Error("Compacted sessions require a valid Codex history snapshot.");
+      events.push({
+        id: randomUUID(), sequence: events.length, type: "unsupported", originalType: "compaction snapshot",
+        reason: "the original conversation records are used",
+      });
+      continue;
     }
 
     if (!payload) {
@@ -126,6 +194,22 @@ export function parseCodexSession(records: JsonObject[]): Session {
     if (record.type === "event_msg") {
       if (payload.type === "task_started") {
         turnId = asString(payload.turn_id);
+      }
+      if (payload.type === "task_complete" && prompt?.turnId && prompt.turnId === payload.turn_id && pending.size === 0) {
+        closeUnansweredTurn(asString(payload.last_agent_message)?.trim() || "[Codex completed this turn without a final reply.]",
+          asString(record.timestamp));
+      }
+      if (payload.type === "turn_aborted" && prompt?.turnId && prompt.turnId === (payload.turn_id ?? turnId)) {
+        for (const [id, entry] of pending) {
+          if (entry.call.turnId !== prompt.turnId) continue;
+          const index = events.indexOf(entry.call);
+          if (index >= 0) events[index] = {
+            id: entry.call.id, sequence: entry.call.sequence, type: "unsupported", originalType: entry.call.nativeType,
+            reason: "the interrupted Codex call has no result",
+          };
+          pending.delete(id);
+        }
+        closeUnansweredTurn("[Codex interrupted this turn.]", asString(record.timestamp));
       }
       if (payload.type === "item_completed" && payload.turn_id === turnId && pending.size === 1) {
         const item = asObject(payload.item);
@@ -174,10 +258,15 @@ export function parseCodexSession(records: JsonObject[]): Session {
       for (const entry of pending.values()) entry.commands = undefined;
       pending.set(callId, { call, commands });
       events.push(call);
+      lastReply = call;
       continue;
     }
     if (nativeType === "function_call_output" || nativeType === "custom_tool_call_output") {
       const callId = asString(payload.call_id);
+      if (!callId && typeof payload.name === "string" && payload.output !== undefined) {
+        events.push({ ...base, type: "unsupported", originalType: nativeType, reason: "no Codex call ID" });
+        continue;
+      }
       if (!callId || payload.output === undefined) throw new Error("Invalid Codex tool result.");
       const result: ToolResultEvent = {
         ...base, type: "tool_result", callId, nativeType,
@@ -187,6 +276,7 @@ export function parseCodexSession(records: JsonObject[]): Session {
       if (entry) readShellOutcome(entry.call, result, entry.commands ?? [], cwd);
       pending.delete(callId);
       events.push(result);
+      lastReply = result;
       continue;
     }
     if (nativeType !== "message") {
@@ -209,6 +299,7 @@ export function parseCodexSession(records: JsonObject[]): Session {
     }
 
     const parts: string[] = [];
+    const omitted: string[] = [];
 
     const kinds = Array.isArray(metadata?.content_item_kinds) ? metadata.content_item_kinds : [];
     for (const [index, item] of payload.content.entries()) {
@@ -216,13 +307,13 @@ export function parseCodexSession(records: JsonObject[]): Session {
       const kind = asString(kinds[index]);
       if (role === "user" && kind && kind !== "unknown" && !kind.startsWith("user.")) continue;
 
-      if (
-        !block ||
-        (block.type !== "input_text" && block.type !== "output_text") ||
-        typeof block.text !== "string"
-      ) {
-        throw new Error("Unsupported Codex content block.");
+      if (!block || typeof block.type !== "string") throw new Error("Invalid Codex content block.");
+      if (block.type !== "input_text" && block.type !== "output_text") {
+        omitted.push(block.type);
+        parts.push("[Codex message attachment omitted]");
+        continue;
       }
+      if (typeof block.text !== "string") throw new Error("Invalid Codex text block.");
 
       const text = block.text.trimStart();
       if (role === "user" && (!kind || kind === "unknown") && (
@@ -235,8 +326,12 @@ export function parseCodexSession(records: JsonObject[]): Session {
 
     if (!text.trim()) continue;
 
+    if (role === "user" && base.turnId && base.turnId === prompt?.turnId && pending.size === 0) {
+      closeUnansweredTurn("[The user sent another message before Codex gave a final reply.]", base.timestamp);
+    }
     const event: MessageEvent = {
       ...base,
+      sequence: events.length,
       type: "message",
       role,
       text,
@@ -247,6 +342,16 @@ export function parseCodexSession(records: JsonObject[]): Session {
     }
 
     events.push(event);
+    for (const originalType of omitted) events.push({
+      ...base, id: randomUUID(), sequence: events.length, type: "unsupported", originalType,
+      reason: "Codex message attachment or unsupported content",
+    });
+    if (role === "user") {
+      prompt = event;
+      lastReply = undefined;
+    } else {
+      lastReply = event;
+    }
   }
 
   conversationTurns(events);

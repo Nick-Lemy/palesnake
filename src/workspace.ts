@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 import { claudeProjectDirectory, isClaudeMessage, isClaudePrompt, parseClaudeSession, prepareClaudeSession } from "./providers/claude";
-import { codexHome, parseCodexSession, prepareCodexSession } from "./providers/codex";
+import { codexHome, readCodexHistory, prepareCodexSession } from "./providers/codex";
 import { asObject, asString, conversationTurns, isJsonValue, parseJsonl, writeSessionFile } from "./types";
 import type { GeneratedSession, JsonObject, JsonValue, PreparedSession, Provider } from "./types";
 
@@ -24,6 +24,7 @@ interface Checkpoint {
   size: number;
   digest: string;
   turns: number;
+  lineage?: string;
 }
 
 interface Pair {
@@ -47,8 +48,6 @@ export type SyncResult = {
   provider: Provider;
   session: GeneratedSession;
 };
-
-const readers = { codex: parseCodexSession, claude: parseClaudeSession };
 
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
@@ -207,8 +206,8 @@ function digest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function checkpoint(id: string, path: string, bytes: Buffer, turns: number): Checkpoint {
-  return { id, path, turns, size: bytes.length, digest: digest(bytes) };
+function checkpoint(id: string, path: string, bytes: Buffer, turns: number, lineage?: string): Checkpoint {
+  return { id, path, turns, size: bytes.length, digest: digest(bytes), lineage };
 }
 
 function includesCheckpoint(bytes: Buffer, expected: Checkpoint): boolean {
@@ -220,10 +219,11 @@ function parseCheckpoint(value: JsonValue | undefined): Checkpoint {
   if (typeof entry?.id !== "string" || typeof entry.path !== "string" || !entry.path.startsWith("/") ||
       typeof entry.size !== "number" || !Number.isSafeInteger(entry.size) || entry.size <= 0 ||
       typeof entry.turns !== "number" || !Number.isSafeInteger(entry.turns) || entry.turns <= 0 ||
-      typeof entry.digest !== "string" || !/^[0-9a-f]{64}$/.test(entry.digest)) {
+      typeof entry.digest !== "string" || !/^[0-9a-f]{64}$/.test(entry.digest) ||
+      (entry.lineage !== undefined && (typeof entry.lineage !== "string" || !/^[0-9a-f]{64}$/.test(entry.lineage)))) {
     throw new Error("Invalid PaleSnake sync checkpoint.");
   }
-  return { id: entry.id, path: entry.path, size: entry.size, turns: entry.turns, digest: entry.digest };
+  return { id: entry.id, path: entry.path, size: entry.size, turns: entry.turns, digest: entry.digest, lineage: entry.lineage };
 }
 
 function parsePair(value: JsonValue | undefined): Pair {
@@ -287,13 +287,14 @@ async function recoverState(path: string, state: SyncState) {
 
 async function readConversation(entry: Conversation, cwd: string) {
   const bytes = await readFile(entry.path);
-  const records = parseJsonl(bytes.toString("utf8"));
-  const session = readers[entry.provider](records);
+  const codex = entry.provider === "codex" ? await readCodexHistory(entry.path, bytes) : undefined;
+  const records = codex?.records ?? parseJsonl(bytes.toString("utf8"));
+  const session = codex?.session ?? parseClaudeSession(records);
   if (session.id !== entry.id || !await matchesDirectory(session.workingDirectory, cwd)) {
     throw new Error("The selected conversation changed. Run palesnake switch again.");
   }
   const turns = conversationTurns(session.events).turns;
-  return { bytes, records, session, turns, checkpoint: checkpoint(session.id, entry.path, bytes, turns.length) };
+  return { bytes, records, session, turns, checkpoint: checkpoint(session.id, entry.path, bytes, turns.length, codex?.lineage) };
 }
 
 async function appendTranscript(path: string, previous: Buffer, addition: Buffer) {
@@ -349,7 +350,9 @@ export async function syncConversation(
     if (prior && counterpart) {
       previous = await readConversation(counterpart, cwd);
       if (!includesCheckpoint(source.bytes, prior[selected.provider]) ||
-          !includesCheckpoint(previous.bytes, prior[provider])) {
+          !includesCheckpoint(previous.bytes, prior[provider]) ||
+          source.checkpoint.lineage !== prior[selected.provider].lineage ||
+          previous.checkpoint.lineage !== prior[provider].lineage) {
         throw new Error("A paired transcript was rewritten. PaleSnake kept both histories.");
       }
 
@@ -387,7 +390,8 @@ export async function syncConversation(
 
       const separator = previous.bytes[previous.bytes.length - 1] === 10 ? "" : "\n";
       addition = Buffer.from(separator + prepared.jsonl + "\n");
-      destination = checkpoint(prepared.id, prepared.path, Buffer.concat([previous.bytes, addition]), previous.turns.length + newTurns);
+      destination = checkpoint(prepared.id, prepared.path, Buffer.concat([previous.bytes, addition]),
+        previous.turns.length + newTurns, previous.checkpoint.lineage);
     } else {
       const session = { ...source.session, workingDirectory: cwd, title: selected.title };
       prepared = provider === "codex" ? prepareCodexSession(session) : await prepareClaudeSession(session);
